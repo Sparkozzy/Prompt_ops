@@ -29,3 +29,23 @@ def test_eval_dataset_update_schema_with_audit():
         updated_by="auditor@mindflow.com.br"
     )
     assert payload.updated_by == "auditor@mindflow.com.br"
+
+
+def test_arena_compare_request_schema():
+    """Valida se ArenaCompareRequest suporta chat_history_a e chat_history_b de forma retrocompatível."""
+    from app.schemas import ArenaCompareRequest
+    id_a = uuid.uuid4()
+    id_b = uuid.uuid4()
+    req = ArenaCompareRequest(
+        version_a_id=id_a,
+        version_b_id=id_b,
+        user_message="Olá",
+        chat_history=[{"role": "user", "content": "Oi"}],
+        chat_history_a=[{"role": "user", "content": "Oi A"}, {"role": "assistant", "content": "Olá da Versão A"}],
+        chat_history_b=[{"role": "user", "content": "Oi B"}, {"role": "assistant", "content": "Olá da Versão B"}]
+    )
+    assert req.version_a_id == id_a
+    assert len(req.chat_history_a) == 2
+    assert len(req.chat_history_b) == 2
+    assert req.chat_history_a[1]["content"] == "Olá da Versão A"
+    assert req.chat_history_b[1]["content"] == "Olá da Versão B"

@@ -91,13 +91,16 @@ async def test_compare_prompts(
     mcp_urls_b = await get_client_mcp_urls(prompt_id=ver_b.prompt_id, client_id=ver_b.client_id)
     tools_b, map_b = await get_client_tools_and_map(mcp_urls_b)
 
-    async def run_ver(ver: PromptVersion, tools: list, t_map: dict):
+    hist_a = payload.chat_history_a if payload.chat_history_a is not None else payload.chat_history
+    hist_b = payload.chat_history_b if payload.chat_history_b is not None else payload.chat_history
+
+    async def run_ver(ver: PromptVersion, tools: list, t_map: dict, history: list):
         start = time.time()
         rendered = render_prompt_template(ver.prompt_text, payload.variables)
         res = await generate_chat_response(
             system_prompt=rendered,
             user_message=payload.user_message,
-            chat_history=payload.chat_history,
+            chat_history=history,
             model=ver.model_name,
             temperature=ver.temperature,
             tools=tools,
@@ -128,7 +131,10 @@ async def test_compare_prompts(
     import traceback
     try:
         # As duas chamadas ao LLM continuam simultâneas (não usam a sessão do banco).
-        response_a, response_b = await asyncio.gather(run_ver(ver_a, tools_a, map_a), run_ver(ver_b, tools_b, map_b))
+        response_a, response_b = await asyncio.gather(
+            run_ver(ver_a, tools_a, map_a, hist_a),
+            run_ver(ver_b, tools_b, map_b, hist_b)
+        )
     except Exception as e:
         print("[ARENA TEST-COMPARE ERROR]", traceback.format_exc())
         raise HTTPException(status_code=500, detail=f"Falha na comparação da Arena: {str(e)}")

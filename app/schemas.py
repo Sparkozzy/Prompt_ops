@@ -74,6 +74,8 @@ class ArenaCompareRequest(BaseModel):
     user_message: str
     variables: Dict[str, Any] = Field(default_factory=dict)
     chat_history: List[Dict[str, str]] = Field(default_factory=list)
+    chat_history_a: Optional[List[Dict[str, Any]]] = None
+    chat_history_b: Optional[List[Dict[str, Any]]] = None
 
 
 class ToolCallDetail(BaseModel):
