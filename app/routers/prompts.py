@@ -4,7 +4,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
 from app.database import get_db_session, get_production_supabase
-from app.models import PromptVersion, get_utc_now
+from app.models import (
+    PromptVersion,
+    EvalRun,
+    ScientificExperimentRun,
+    PromptVersionHypothesis,
+    get_utc_now,
+)
 from app.schemas import (
     PromptVersionCreate,
     PromptVersionRead,
@@ -201,7 +207,34 @@ async def create_prompt_version(
     payload: PromptVersionCreate,
     session: AsyncSession = Depends(get_db_session)
 ):
-    """Cria uma nova versão de trabalho (draft) no banco dedicado."""
+    """
+    Cria uma nova versão de trabalho (draft). Hard-Gate de encadeamento: se `parent_version_id`
+    apontar para um draft não publicado, esse pai precisa ter um run pareado concluído
+    (execute-paired) como Tratamento — R_{k+1} só nasce após R_k validada.
+    """
+    if payload.parent_version_id:
+        parent = (await session.execute(
+            select(PromptVersion).where(PromptVersion.id == payload.parent_version_id)
+        )).scalar_one_or_none()
+        if not parent:
+            raise HTTPException(status_code=422, detail="parent_version_id inexistente.")
+        if parent.prompt_id != payload.prompt_id:
+            raise HTTPException(status_code=422, detail="parent_version_id pertence a outro prompt_id.")
+        if parent.status != "published" and parent.published_at is None:
+            done = (await session.execute(
+                select(ScientificExperimentRun).where(
+                    ScientificExperimentRun.treatment_version_id == parent.id,
+                    ScientificExperimentRun.status == "completed",
+                )
+            )).scalars().first()
+            if not done:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Hard-Gate M-SPEM v2: a versão pai é um draft sem run pareado concluído. "
+                        "Valide a rodada anterior (preregister + execute-paired) antes de criar a próxima."
+                    ),
+                )
     version = PromptVersion(
         prompt_id=payload.prompt_id,
         client_id=payload.client_id,
@@ -213,6 +246,8 @@ async def create_prompt_version(
         temperature=payload.temperature,
         commit_message=payload.commit_message,
         author_email=payload.author_email,
+        parent_version_id=payload.parent_version_id,
+        round_number=payload.round_number,
         status="draft",
         created_at=get_utc_now(),
         updated_at=get_utc_now()
@@ -260,9 +295,10 @@ async def publish_version_to_production(
     session: AsyncSession = Depends(get_db_session)
 ):
     """
-    Quality Gate & Deploy:
-    Apenas publica se eval_score >= 0.90 (ou 90%).
-    Atualiza a linha existente na coluna correta da tabela Prompts do Supabase mantendo o mesmo id.
+    Hard-Gates de publicação (HTTP 422 com `blocking_reasons`), exceto rollback legítimo
+    (`is_rollback=true` só para versão com published_at anterior):
+    full_suite concluída, score >= 90%, 100% em refutação e anti-casos, zero contaminação A/B,
+    proveniência com prereg+run pareado concluído em cada elo da cadeia e zero runs incompletos.
     """
     stmt = select(PromptVersion).where(PromptVersion.id == payload.version_id)
     result = await session.execute(stmt)
@@ -270,12 +306,80 @@ async def publish_version_to_production(
     if not version:
         raise HTTPException(status_code=404, detail="Versão não encontrada.")
 
-    # Quality Gate
-    if version.eval_score is None or version.eval_score < 0.90:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Quality Gate Bloqueado: A versão precisa atingir no mínimo 90% de aprovação (score atual: {((version.eval_score or 0) * 100):.1f}%)."
-        )
+    if payload.is_rollback:
+        if version.published_at is None:
+            raise HTTPException(
+                status_code=422,
+                detail={"blocking_reasons": ["rollback_not_allowed: versão nunca foi publicada; use o ciclo completo."]},
+            )
+    else:
+        reasons = []
+        run = (await session.execute(
+            select(EvalRun).where(
+                EvalRun.version_id == version.id,
+                EvalRun.run_scope == "full_suite",
+                EvalRun.status == "completed",
+            ).order_by(EvalRun.completed_at.desc()).limit(1)
+        )).scalar_one_or_none()
+        if not run:
+            reasons.append("full_suite_required: nenhuma suíte completa concluída para esta versão.")
+        else:
+            if version.eval_score is None or version.eval_score < 0.90:
+                reasons.append(f"overall_score_gate: score {((version.eval_score or 0) * 100):.1f}% < 90%.")
+            if (run.refutation_passed or 0) != (run.refutation_total or 0):
+                reasons.append(f"refutation_gate: {run.refutation_passed}/{run.refutation_total} casos de refutação aprovados (exigido 100%).")
+            if (run.anti_case_passed or 0) != (run.anti_case_total or 0):
+                reasons.append(f"anti_case_gate: {run.anti_case_passed}/{run.anti_case_total} anti-casos aprovados (exigido 100%).")
+            if (run.contamination_count or 0) > 0:
+                reasons.append(f"zero_contamination_gate: {run.contamination_count} caso(s) com contaminação Tipo A/B.")
+
+        # Proveniência por elo da cadeia de drafts (até chegar numa versão publicada)
+        chain, cur, guard = [], version, 0
+        while cur is not None and guard < 50:
+            guard += 1
+            chain.append(cur)
+            if not cur.parent_version_id:
+                break
+            nxt = (await session.execute(
+                select(PromptVersion).where(PromptVersion.id == cur.parent_version_id)
+            )).scalar_one_or_none()
+            if nxt is None or nxt.status == "published" or nxt.published_at is not None:
+                break
+            cur = nxt
+        for v in chain:
+            prov = (await session.execute(
+                select(PromptVersionHypothesis).where(PromptVersionHypothesis.version_id == v.id)
+            )).scalars().all()
+            ok = False
+            for p in prov:
+                if not p.prereg_sha256 or not p.run_id:
+                    continue
+                r = (await session.execute(
+                    select(ScientificExperimentRun).where(
+                        ScientificExperimentRun.run_id == p.run_id,
+                        ScientificExperimentRun.status == "completed",
+                    )
+                )).scalar_one_or_none()
+                if r:
+                    ok = True
+                    break
+            if not ok:
+                reasons.append(f"provenance_gate: versão '{v.version_label}' sem proveniência com prereg_sha256 + run pareado concluído.")
+
+        incomplete = (await session.execute(
+            select(ScientificExperimentRun).where(
+                ScientificExperimentRun.prompt_id == version.prompt_id,
+                ScientificExperimentRun.status == "started",
+            )
+        )).scalars().all()
+        if incomplete:
+            reasons.append(f"no_file_drawer_gate: {len(incomplete)} run(s) iniciado(s) e não concluído(s) para este prompt (S7).")
+
+        if reasons:
+            raise HTTPException(
+                status_code=422,
+                detail={"message": "Publicação bloqueada pelos Hard-Gates M-SPEM v2 / Quality Gate.", "blocking_reasons": reasons},
+            )
 
     # Identifica a coluna oficial correspondente ao canal
     ch = (getattr(version, "channel", "whatsapp") or "whatsapp").lower()
@@ -335,11 +439,28 @@ async def publish_version_to_production(
     except Exception as rag_err:
         print(f"[Publish RAG Sync Warning] Falha ao atualizar RAG Parent-Child: {rag_err}")
 
+    # Baixa auditada de feedbacks (somente após publicação bem-sucedida e com IDs explícitos do usuário)
+    applied_count = 0
+    if payload.applied_feedback_ids:
+        fb_update = {"status": "aplicado"}
+        if payload.target_feedback_client_id:
+            fb_update["client_id"] = payload.target_feedback_client_id
+        if payload.target_feedback_client_name:
+            fb_update["client_name"] = payload.target_feedback_client_name
+        for fid in payload.applied_feedback_ids:
+            try:
+                supabase.table("client_feedbacks").update(fb_update).eq("id", fid).execute()
+                applied_count += 1
+            except Exception as fb_err:
+                print(f"[Publish Warning] Falha ao baixar feedback {fid}: {fb_err}")
+
     return PromptPublishResponse(
         success=True,
         message="Versão aprovada e publicada em produção no Supabase com sucesso!",
         prompt_id=version.prompt_id,
         version_label=version.version_label,
         approval_rate=version.eval_score,
-        published_at=version.published_at
+        published_at=version.published_at,
+        is_rollback=payload.is_rollback,
+        applied_feedbacks_count=applied_count,
     )

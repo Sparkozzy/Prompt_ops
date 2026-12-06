@@ -13,6 +13,7 @@ from app.models import (
     PromptVersionHypothesis,
     PromptVersion,
     GlobalEvalCase,
+    EvalDataset,
     get_utc_now,
 )
 from app.schemas import (
@@ -21,6 +22,7 @@ from app.schemas import (
     ExperimentRunStartRequest,
     ExperimentRunCompleteRequest,
     PromptVersionHypothesisCreate,
+    ExecutePairedExperimentRequest,
     GlobalEvalCaseCreate,
 )
 from app.services.science_service import (
@@ -29,7 +31,11 @@ from app.services.science_service import (
     lint_hypothesis_generality,
     validate_and_freeze_prereg,
     evaluate_paired_replication,
+    get_model_tier_info,
+    sync_scientific_docs_in_db,
 )
+from app.services.eval_service import evaluate_single_turn_case
+import hashlib
 
 router = APIRouter(prefix="/science", tags=["Prompt Science (M-SPEM v2)"])
 
@@ -294,9 +300,41 @@ async def record_prompt_version_provenance(
     session: AsyncSession = Depends(get_db_session),
 ):
     """
-    Registra a proveniência científica de uma versão de prompt (qual hipótese G-*
-    foi criada ou aplicada naquela rodada).
+    Registra a proveniência científica de uma versão de prompt. Hard-Gate: exige
+    version_id existente, pré-registro congelado da mesma hipótese e run pareado
+    concluído (status=completed) vinculado — proveniência retroativa/cosmética é rejeitada.
     """
+    ver = (await session.execute(
+        select(PromptVersion).where(PromptVersion.id == payload.version_id)
+    )).scalar_one_or_none()
+    if not ver:
+        raise HTTPException(status_code=422, detail="version_id inexistente.")
+
+    prereg = (await session.execute(
+        select(ExperimentPreregistration).where(
+            ExperimentPreregistration.prereg_sha256 == payload.prereg_sha256
+        )
+    )).scalar_one_or_none()
+    if not prereg or prereg.hypothesis_id != payload.hypothesis_id:
+        raise HTTPException(
+            status_code=422,
+            detail="prereg_sha256 inexistente ou pertencente a outra hipótese (1 Rodada = 1 Hipótese).",
+        )
+
+    run = (await session.execute(
+        select(ScientificExperimentRun).where(ScientificExperimentRun.run_id == payload.run_id)
+    )).scalar_one_or_none()
+    if (
+        not run
+        or run.status != "completed"
+        or run.prereg_sha256 != payload.prereg_sha256
+        or run.treatment_version_id != payload.version_id
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="run_id deve estar 'completed', ligado ao mesmo prereg_sha256 e ter esta versão como Tratamento (execute-paired).",
+        )
+
     row = PromptVersionHypothesis(
         version_id=payload.version_id,
         prompt_id=payload.prompt_id,
@@ -320,6 +358,187 @@ async def record_prompt_version_provenance(
         "hypothesis_id": row.hypothesis_id,
         "round_mode": row.round_mode,
         "delta_p_summary": row.delta_p_summary,
+    }
+
+
+@router.post("/runs/execute-paired")
+async def execute_paired_experiment(
+    payload: ExecutePairedExperimentRequest,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """
+    Executor pareado server-side (S1, S2, S3, S5, S6, S7, S11): roda Controle vs Tratamento nos
+    mesmos casos × k amostras, calcula estatística por código, grava evento, vincula proveniência
+    e regenera Livro-Razão/Memória Ativa. Não depende de Python local.
+    """
+    await ensure_scientific_tables_seeded(session)
+
+    prereg = (await session.execute(
+        select(ExperimentPreregistration).where(
+            ExperimentPreregistration.prereg_sha256 == payload.prereg_sha256
+        )
+    )).scalar_one_or_none()
+    if not prereg:
+        raise HTTPException(status_code=422, detail="prereg_sha256 não encontrado: execute /science/preregister antes.")
+
+    ctrl = (await session.execute(select(PromptVersion).where(PromptVersion.id == payload.control_version_id))).scalar_one_or_none()
+    treat = (await session.execute(select(PromptVersion).where(PromptVersion.id == payload.treatment_version_id))).scalar_one_or_none()
+    if not ctrl or not treat:
+        raise HTTPException(status_code=404, detail="Versão Controle ou Tratamento não encontrada.")
+    if ctrl.prompt_id != treat.prompt_id or (prereg.prompt_id and prereg.prompt_id != treat.prompt_id):
+        raise HTTPException(status_code=422, detail="Controle, Tratamento e pré-registro devem ser do mesmo prompt_id.")
+    if ctrl.id == treat.id:
+        raise HTTPException(status_code=422, detail="Controle e Tratamento devem ser versões distintas (S2).")
+
+    # S11 Low-Model-First: criação nova de prompt exige T0/T1 (ou run de tier inferior registrado)
+    tier = get_model_tier_info(treat.model_name)
+    if payload.is_new_prompt_creation and not tier["is_low_tier"] and not payload.lower_tier_run_id:
+        raise HTTPException(
+            status_code=422,
+            detail="Salvaguarda S11: criação nova de prompt deve iniciar em T0/T1 (ex.: gpt-4o-mini) ou informar lower_tier_run_id.",
+        )
+
+    # Casos: dataset_ids explícitos ou ids UUID presentes no pré-registro
+    ids = payload.dataset_ids
+    if not ids:
+        derived = []
+        for c in prereg.cases_json or []:
+            try:
+                derived.append(uuid.UUID(str(c.get("id"))))
+            except Exception:
+                continue
+        ids = derived
+    if not ids:
+        raise HTTPException(status_code=422, detail="Informe dataset_ids (ou use ids UUID de EvalDataset nos casos do pré-registro).")
+
+    cases = (await session.execute(
+        select(EvalDataset).where(EvalDataset.id.in_(ids), EvalDataset.is_active == True)
+    )).scalars().all()
+    if len(cases) != len(set(ids)):
+        raise HTTPException(status_code=422, detail="Algum dataset_id é inexistente ou inativo.")
+    if len(cases) < 3:
+        raise HTTPException(status_code=422, detail="Mínimo de 3 casos pareados (S5).")
+    min_anti = max(1, -(-len(cases) // 5))
+    if sum(1 for c in cases if c.is_anti_case) < min_anti:
+        raise HTTPException(status_code=422, detail=f"S5: exigido >= 20% de anti-casos (mínimo {min_anti}).")
+
+    k = max(1, int(payload.k_samples or prereg.k_samples or 1))
+    run_id = f"run-{uuid.uuid4().hex[:12]}"
+    run_row = ScientificExperimentRun(
+        run_id=run_id,
+        prereg_sha256=prereg.prereg_sha256,
+        hypothesis_id=prereg.hypothesis_id,
+        round_mode=prereg.round_mode,
+        domain_id=prereg.domain_id,
+        prompt_id=treat.prompt_id,
+        channel=treat.channel,
+        model_name=treat.model_name,
+        temperature=treat.temperature,
+        status="started",  # S7: registrado antes de qualquer inferência
+        control_version_id=ctrl.id,
+        treatment_version_id=treat.id,
+        control_prompt_sha256=hashlib.sha256(ctrl.prompt_text.encode("utf-8")).hexdigest(),
+        treatment_prompt_sha256=hashlib.sha256(treat.prompt_text.encode("utf-8")).hexdigest(),
+        started_at=get_utc_now(),
+    )
+    session.add(run_row)
+    await session.commit()
+
+    async def _run(version, c):
+        return await evaluate_single_turn_case(
+            prompt_text=version.prompt_text,
+            model_name=version.model_name,
+            temperature=version.temperature,
+            case_input=c.input_data,
+            expected_criteria=c.expected_criteria,
+            prompt_id=version.prompt_id,
+            client_id=version.client_id,
+            requires_tool=c.requires_tool,
+            expected_tool_name=c.expected_tool_name,
+            version_id=version.id,
+            forbidden_literal_ids=c.forbidden_literal_ids or [],
+            forbidden_symbolic_placeholders=c.forbidden_symbolic_placeholders or [],
+            forbid_tool_call=bool(c.forbid_tool_call),
+            expected_tool_args=c.expected_tool_args or {},
+            required_text_terms=c.required_text_terms or [],
+            forbidden_text_terms=c.forbidden_text_terms or [],
+            required_regex=c.required_regex or [],
+            forbidden_regex=c.forbidden_regex or [],
+        )
+
+    outcomes, raw_cases = [], []
+    try:
+        for c in cases:
+            cp = tp = ca = cb = 0
+            for _ in range(k):
+                ce = await _run(ctrl, c)
+                te = await _run(treat, c)
+                cp += int(ce["passed"])
+                tp += int(te["passed"])
+                reason = te.get("contamination_reason") or ""
+                if te.get("is_contaminated"):
+                    if "Tipo A" in reason:
+                        ca += 1
+                    else:
+                        cb += 1
+            outcomes.append({
+                "case_id": str(c.id), "is_anti_case": bool(c.is_anti_case), "k_samples": k,
+                "control_passes": cp, "treatment_passes": tp,
+                "treatment_contamination_a": ca, "treatment_contamination_b": cb,
+            })
+            raw_cases.append({"case_id": str(c.id), "scenario": c.scenario_name, "control_passes": cp, "treatment_passes": tp})
+    except Exception as e:
+        run_row.status = "failed"
+        run_row.manifest_json = {"error": str(e)}
+        await session.commit()
+        raise HTTPException(status_code=500, detail=f"Run {run_id} falhou e permanece registrado (S7): {e}")
+
+    stats = evaluate_paired_replication(outcomes, k_samples=k)
+    run_row.status = "completed"
+    run_row.stats_json = stats
+    run_row.manifest_json = {"cases": raw_cases, "lower_tier_run_id": payload.lower_tier_run_id}
+    run_row.completed_at = get_utc_now()
+
+    session.add(HypothesisEvent(
+        event_id=f"evt-rep-{run_id}",
+        event_type="replication_event",
+        hypothesis_id=prereg.hypothesis_id,
+        run_id=run_id,
+        prereg_sha256=prereg.prereg_sha256,
+        round_mode=prereg.round_mode,
+        domain_id=prereg.domain_id,
+        prompt_id=treat.prompt_id,
+        channel=treat.channel,
+        model_name=treat.model_name,
+        temperature=treat.temperature,
+        n_cases=stats["n_cases"], k_samples=stats["k_samples"],
+        control_pass_rate=stats["control_pass_rate"],
+        treatment_pass_rate=stats["treatment_pass_rate"],
+        anti_case_regressions=stats["anti_case_regressions"],
+        contamination_type_a=stats["contamination_type_a"],
+        contamination_type_b=stats["contamination_type_b"],
+        mcnemar_p=stats["mcnemar_p"],
+        posterior_prob_treatment_better=stats["posterior_prob_treatment_better"],
+        verdict=stats["verdict"], score_delta=stats["score_delta"],
+        evidence_ref=f"run:{run_id}", notes=stats["reason"], created_at=get_utc_now(),
+    ))
+    session.add(PromptVersionHypothesis(
+        version_id=treat.id, prompt_id=treat.prompt_id, channel=treat.channel,
+        hypothesis_id=prereg.hypothesis_id, round_mode=prereg.round_mode,
+        delta_p_summary=payload.delta_p_summary or prereg.delta_p_description,
+        prereg_sha256=prereg.prereg_sha256, run_id=run_id,
+        author_email=payload.author_email, created_at=get_utc_now(),
+    ))
+    await session.commit()
+
+    state = await sync_scientific_docs_in_db(session, summary=f"Run pareado {run_id} ({prereg.hypothesis_id})")
+    hyp = state["hypotheses"].get(prereg.hypothesis_id, {})
+    return {
+        "run_id": run_id,
+        "computed_stats": stats,
+        "updated_hypothesis_score": hyp.get("score"),
+        "updated_hypothesis_status": hyp.get("status"),
+        "provenance_recorded": True,
     }
 
 

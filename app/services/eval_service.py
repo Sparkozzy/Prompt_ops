@@ -45,6 +45,40 @@ def check_contamination_in_tool_calls(
     return False, None
 
 
+def check_text_assertions(
+    generated_text: str,
+    required_text_terms: Optional[List[str]] = None,
+    forbidden_text_terms: Optional[List[str]] = None,
+    required_regex: Optional[List[str]] = None,
+    forbidden_regex: Optional[List[str]] = None,
+) -> (bool, List[str]):
+    """
+    Avalia asserções determinísticas positivas e negativas sobre a resposta textual do assistente (Salvaguarda S5).
+    Permite falseabilidade por código em rodadas puramente conversacionais (sem chamada de tool).
+    """
+    text_norm = (generated_text or "").lower()
+    raw_text = generated_text or ""
+    violations: List[str] = []
+
+    for term in (required_text_terms or []):
+        if term and str(term).lower() not in text_norm:
+            violations.append(f"Termo obrigatório ausente no texto: '{term}'.")
+
+    for bad_term in (forbidden_text_terms or []):
+        if bad_term and str(bad_term).lower() in text_norm:
+            violations.append(f"Termo proibido detectado no texto: '{bad_term}'.")
+
+    for pattern in (required_regex or []):
+        if pattern and not re.search(pattern, raw_text, flags=re.IGNORECASE | re.DOTALL):
+            violations.append(f"Padrão regex obrigatório não atendido: /{pattern}/.")
+
+    for bad_pattern in (forbidden_regex or []):
+        if bad_pattern and re.search(bad_pattern, raw_text, flags=re.IGNORECASE | re.DOTALL):
+            violations.append(f"Padrão regex proibido detectado: /{bad_pattern}/.")
+
+    return (len(violations) == 0), violations
+
+
 async def evaluate_single_turn_case(
     prompt_text: str,
     model_name: str,
@@ -60,6 +94,10 @@ async def evaluate_single_turn_case(
     forbidden_symbolic_placeholders: Optional[List[str]] = None,
     forbid_tool_call: bool = False,
     expected_tool_args: Optional[Dict[str, Any]] = None,
+    required_text_terms: Optional[List[str]] = None,
+    forbidden_text_terms: Optional[List[str]] = None,
+    required_regex: Optional[List[str]] = None,
+    forbidden_regex: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Executa a inferência de um caso de teste conectando aos servidores MCP reais,
@@ -211,10 +249,24 @@ async def evaluate_single_turn_case(
         passed = False
         reasoning = f"REPROVADO POR CONTAMINAÇÃO: {contamination_reason} | Detalhes do Juiz: {reasoning}"
 
+    # Asserções determinísticas de texto (Salvaguarda S5 para regras conversacionais)
+    text_ok, text_violations = check_text_assertions(
+        generated_text=generated_text,
+        required_text_terms=required_text_terms,
+        forbidden_text_terms=forbidden_text_terms,
+        required_regex=required_regex,
+        forbidden_regex=forbidden_regex,
+    )
+    if not text_ok:
+        passed = False
+        reasoning = f"REPROVADO EM ASSERÇÃO DETERMINÍSTICA DE TEXTO: {' '.join(text_violations)} | {reasoning}"
+
     return {
         "passed": passed,
         "is_contaminated": is_contaminated,
         "contamination_reason": contamination_reason,
+        "text_assertions_ok": text_ok,
+        "text_violations": text_violations,
         "generated_response": generated_text,
         "judge_reasoning": reasoning,
         "tool_called": tool_called_name,

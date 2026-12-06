@@ -470,19 +470,29 @@ def validate_and_freeze_prereg(prereg: Dict[str, Any]) -> Tuple[bool, List[str],
         cid = c.get("id") or f"case_{idx+1}"
         has_positive = bool(
             c.get("expected_tool")
+            or c.get("expected_tool_name")
             or c.get("expected_args")
+            or c.get("expected_tool_args")
             or c.get("expected_criteria")
+            or c.get("required_text_terms")
+            or c.get("required_regex")
             or c.get("forbid_tool_call") is True
         )
         has_negative = bool(
             c.get("forbidden_literal_ids") is not None
             or c.get("forbidden_symbolic_placeholders") is not None
+            or c.get("forbidden_text_terms")
+            or c.get("forbidden_regex")
             or c.get("forbid_tool_call") is True
         )
         if not has_positive:
-            errors.append(f"Caso '{cid}' sem critério positivo explícito (expected_tool, expected_args ou forbid_tool_call).")
+            errors.append(
+                f"Caso '{cid}' sem critério positivo explícito (expected_tool, expected_args, required_text_terms, expected_criteria ou forbid_tool_call)."
+            )
         if not has_negative:
-            errors.append(f"Caso '{cid}' sem critério negativo explícito (forbidden_literal_ids/placeholders ou forbid_tool_call).")
+            errors.append(
+                f"Caso '{cid}' sem critério negativo explícito (forbidden_literal_ids/placeholders, forbidden_text_terms/regex ou forbid_tool_call)."
+            )
 
     frozen = dict(prereg)
     frozen["prereg_sha256"] = compute_prereg_hash(prereg)
@@ -796,3 +806,123 @@ async def compute_scientific_state_from_db(session: AsyncSession) -> Dict[str, A
         "audit_migrations": audit_migrations,
         "incomplete_runs": incomplete_runs,
     }
+
+
+def get_model_tier_info(model_name: Optional[str]) -> Dict[str, Any]:
+    """Classifica o modelo OpenAI na escada de tiers da Salvaguarda S11 (Low-Model-First)."""
+    name = str(model_name or "").strip().lower()
+    if "nano" in name:
+        return {"tier": "T0", "rank": 0, "cost_ratio": 1.0, "is_low_tier": True}
+    if "mini" in name or "flash" in name:
+        return {"tier": "T1", "rank": 1, "cost_ratio": 4.0, "is_low_tier": True}
+    if "o3" in name or "o4" in name or "gpt-5" in name:
+        return {"tier": "T3", "rank": 3, "cost_ratio": 32.0, "is_low_tier": False}
+    if "gpt-4" in name:
+        return {"tier": "T2", "rank": 2, "cost_ratio": 16.0, "is_low_tier": False}
+    return {"tier": "T1", "rank": 1, "cost_ratio": 4.0, "is_low_tier": True}
+
+
+def render_ledger_markdown_from_state(state: Dict[str, Any]) -> str:
+    """Renderiza deterministicamente o Livro-Razão a partir do estado no banco (Salvaguarda S3)."""
+    hypotheses = state.get("hypotheses", {})
+    incomplete_runs = state.get("incomplete_runs", [])
+    ordered = sorted(
+        hypotheses.values(),
+        key=lambda x: (x.get("score", 0), len(x.get("domains_passed", [])), x.get("hypothesis_id", "")),
+        reverse=True,
+    )
+    lines = [
+        "<!-- GERADO AUTOMATICAMENTE PELO SERVIDOR PROMPTOPS (SALVAGUARDA S3 — SEM EDIÇÃO MANUAL) -->",
+        "# Livro-Razão de Hipóteses Científicas de Prompts (Prompt Hypotheses Ledger — M-SPEM v2)",
+        "",
+        "## Ranking Consolidado de Hipóteses Gerais (`G-*`)",
+        "",
+        "| ID Geral | Modo de Falha | Título | Score | Domínios Validados | Modelos | Status |",
+        "| :---: | :---: | :--- | :---: | :--- | :--- | :---: |",
+    ]
+    for h in ordered:
+        doms = ", ".join(h.get("domains_passed") or []) or "—"
+        mods = ", ".join(h.get("models_passed") or []) or "—"
+        lines.append(
+            f"| **`{h['hypothesis_id']}`** | `{h['failure_mode_id']}` | **{h['title']}** | "
+            f"**`{h['score']:+d} pt(s)`** | `{doms}` | `{mods}` | {h['status']} |"
+        )
+    lines.extend(["", "## Execuções Incompletas (Salvaguarda S7 — Sem Gaveta)", ""])
+    if not incomplete_runs:
+        lines.append("- *Zero execuções incompletas ou omitidas.*")
+    else:
+        for ir in incomplete_runs:
+            lines.append(
+                f"- ⚠️ `run_id={ir.get('run_id')}` | Hipótese `{ir.get('hypothesis_id')}` | "
+                f"Domínio `{ir.get('domain_id')}` | Iniciado em `{ir.get('started_at')}`"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def render_active_memory_xml_from_state(state: Dict[str, Any]) -> str:
+    """Renderiza deterministicamente active_memory.xml sincronizado com o placar científico."""
+    hypotheses = state.get("hypotheses", {})
+    positive = sorted(
+        [h for h in hypotheses.values() if h.get("score", 0) >= 1],
+        key=lambda x: (x.get("score", 0), x.get("hypothesis_id", "")),
+        reverse=True,
+    )
+    xml = [
+        '<memoria_ativa versao="2.0" escopo="prompts_de_clientes_tabela_prompts" gerada_por="promptops_science_service">',
+        "  <regras_de_geracao>",
+        '    <regra tipo="IMUTAVEL" id="R001">Todo prompt de cliente deve declarar explicitamente persona, contexto, formato de output e critério de encerramento.</regra>',
+        '    <regra tipo="IMUTAVEL" id="R002">Estrutura de output sempre em XML ou Markdown conforme padrão da empresa. Nunca misturar os dois no mesmo bloco.</regra>',
+        '    <regra tipo="IMUTAVEL" id="R003_T01" escopo_refutado="G-LIT-ID">Proibição absoluta de IDs numéricos literais de casos antigos em exemplos ou regras de tool calling dinâmico.</regra>',
+    ]
+    for idx, h in enumerate(positive, start=4):
+        hid = h["hypothesis_id"]
+        xml.append(
+            f'    <regra tipo="MUTAVEL" id="R{idx:03d}_{hid.replace("-", "_")}" status_cientifico="score_{h["score"]}pt">'
+            f'[{hid} | {h["score"]:+d} pt(s)] {h["title"]}: {h["general_statement"]}</regra>'
+        )
+    xml.extend(["  </regras_de_geracao>", "</memoria_ativa>"])
+    return "\n".join(xml) + "\n"
+
+
+async def sync_scientific_docs_in_db(session: AsyncSession, summary: str = "Atualização automática M-SPEM v2") -> Dict[str, Any]:
+    """Atualiza atomicamente prompt_hypotheses_ledger e active_memory_xml em prompt_engineering_docs."""
+    state = await compute_scientific_state_from_db(session)
+    ledger_md = render_ledger_markdown_from_state(state)
+    memory_xml = render_active_memory_xml_from_state(state)
+
+    for doc_key, title, content in [
+        (
+            "prompt_hypotheses_ledger",
+            "Livro-Razão de Hipóteses Científicas de Prompts (Prompt Hypotheses Ledger)",
+            ledger_md,
+        ),
+        (
+            "active_memory_xml",
+            "Memória Ativa do Compilador de Prompts Corporativos (active_memory.xml)",
+            memory_xml,
+        ),
+    ]:
+        res = await session.execute(
+            select(PromptEngineeringDoc).where(PromptEngineeringDoc.doc_key == doc_key)
+        )
+        doc = res.scalar_one_or_none()
+        if doc:
+            doc.content = content
+            doc.version = (doc.version or 1) + 1
+            doc.updated_by = "science_service_auto"
+            doc.change_summary = summary
+            doc.updated_at = get_utc_now()
+        else:
+            session.add(
+                PromptEngineeringDoc(
+                    doc_key=doc_key,
+                    title=title,
+                    content=content,
+                    version=1,
+                    updated_by="science_service_auto",
+                    change_summary=summary,
+                    updated_at=get_utc_now(),
+                )
+            )
+    await session.commit()
+    return state

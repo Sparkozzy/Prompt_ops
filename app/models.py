@@ -32,7 +32,9 @@ class PromptVersion(Base):
     status = Column(String(50), default="draft", index=True)  # draft, in_testing, approved, published, archived
     commit_message = Column(Text, nullable=True)
     author_email = Column(String(255), nullable=False)
-    eval_score = Column(Float, nullable=True)  # Último score obtido (0.0 a 1.0)
+    eval_score = Column(Float, nullable=True)  # Último score obtido na suíte completa (0.0 a 1.0)
+    parent_version_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    round_number = Column(Integer, nullable=True)
     
     created_at = Column(DateTime(timezone=True), default=get_utc_now, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now, nullable=False)
@@ -70,6 +72,10 @@ class EvalDataset(Base):
     expected_tool_args = Column(JSONType, default=dict)
     forbidden_literal_ids = Column(JSONType, default=list)
     forbidden_symbolic_placeholders = Column(JSONType, default=list)
+    required_text_terms = Column(JSONType, default=list)
+    forbidden_text_terms = Column(JSONType, default=list)
+    required_regex = Column(JSONType, default=list)
+    forbidden_regex = Column(JSONType, default=list)
     
     created_at = Column(DateTime(timezone=True), default=get_utc_now, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now, nullable=False)
@@ -86,7 +92,13 @@ class EvalRun(Base):
     total_cases = Column(Integer, default=0)
     passed_cases = Column(Integer, default=0)
     approval_rate = Column(Float, default=0.0)  # 0.0 a 1.0
-    triggered_by = Column(String(50), default="manual")  # manual, pre_publish
+    run_scope = Column(String(30), default="full_suite", nullable=False, index=True)  # full_suite ou targeted
+    refutation_total = Column(Integer, default=0)
+    refutation_passed = Column(Integer, default=0)
+    anti_case_total = Column(Integer, default=0)
+    anti_case_passed = Column(Integer, default=0)
+    contamination_count = Column(Integer, default=0)
+    triggered_by = Column(String(50), default="manual")  # manual, pre_publish, targeted
     started_at = Column(DateTime(timezone=True), default=get_utc_now, nullable=False)
     completed_at = Column(DateTime(timezone=True), nullable=True)
 
@@ -106,6 +118,8 @@ class EvalCaseResult(Base):
     judge_reasoning = Column(Text, nullable=False)
     tool_called = Column(String(100), nullable=True)
     tool_call_valid = Column(Boolean, nullable=True)
+    is_contaminated = Column(Boolean, default=False)
+    contamination_reason = Column(Text, nullable=True)
     execution_time_ms = Column(Integer, default=0)
 
     run = relationship("EvalRun", back_populates="cases")
@@ -286,6 +300,8 @@ class ScientificExperimentRun(Base):
     model_name = Column(String(100), default="gpt-4o", nullable=False)
     temperature = Column(Float, default=0.7, nullable=False)
     status = Column(String(50), default="started", nullable=False, index=True)
+    control_version_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    treatment_version_id = Column(UUID(as_uuid=True), nullable=True, index=True)
     control_prompt_sha256 = Column(String(64), nullable=True)
     treatment_prompt_sha256 = Column(String(64), nullable=True)
     stats_json = Column(JSONType, nullable=True)
@@ -367,6 +383,8 @@ class GlobalEvalCase(Base):
     forbid_tool_call = Column(Boolean, default=False)
     forbidden_literal_ids = Column(JSONType, default=list)
     forbidden_symbolic_placeholders = Column(JSONType, default=list)
+    required_text_terms = Column(JSONType, default=list)
+    forbidden_text_terms = Column(JSONType, default=list)
     created_by = Column(String(255), default="red_team_refuter", nullable=False)
     created_at = Column(DateTime(timezone=True), default=get_utc_now, nullable=False)
 

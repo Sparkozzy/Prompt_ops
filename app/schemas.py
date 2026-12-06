@@ -17,6 +17,8 @@ class PromptVersionBase(BaseModel):
     model_name: str = "gpt-4o"
     temperature: float = 0.7
     commit_message: Optional[str] = None
+    parent_version_id: Optional[UUID] = None
+    round_number: Optional[int] = None
 
 
 class PromptVersionCreate(PromptVersionBase):
@@ -65,7 +67,7 @@ class ArenaSingleTestRequest(BaseModel):
     version_id: UUID
     user_message: str
     variables: Dict[str, Any] = Field(default_factory=dict)
-    chat_history: List[Dict[str, str]] = Field(default_factory=list)
+    chat_history: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class ArenaCompareRequest(BaseModel):
@@ -73,7 +75,7 @@ class ArenaCompareRequest(BaseModel):
     version_b_id: UUID
     user_message: str
     variables: Dict[str, Any] = Field(default_factory=dict)
-    chat_history: List[Dict[str, str]] = Field(default_factory=list)
+    chat_history: List[Dict[str, Any]] = Field(default_factory=list)
     chat_history_a: Optional[List[Dict[str, Any]]] = None
     chat_history_b: Optional[List[Dict[str, Any]]] = None
 
@@ -116,6 +118,10 @@ class EvalDatasetCreate(BaseModel):
     expected_tool_args: Dict[str, Any] = Field(default_factory=dict)
     forbidden_literal_ids: List[str] = Field(default_factory=list)
     forbidden_symbolic_placeholders: List[str] = Field(default_factory=list)
+    required_text_terms: List[str] = Field(default_factory=list)
+    forbidden_text_terms: List[str] = Field(default_factory=list)
+    required_regex: List[str] = Field(default_factory=list)
+    forbidden_regex: List[str] = Field(default_factory=list)
 
 
 class EvalDatasetUpdate(BaseModel):
@@ -133,6 +139,12 @@ class EvalDatasetUpdate(BaseModel):
     expected_tool_args: Optional[Dict[str, Any]] = None
     forbidden_literal_ids: Optional[List[str]] = None
     forbidden_symbolic_placeholders: Optional[List[str]] = None
+    required_text_terms: Optional[List[str]] = None
+    forbidden_text_terms: Optional[List[str]] = None
+    required_regex: Optional[List[str]] = None
+    forbidden_regex: Optional[List[str]] = None
+    human_approved: bool = False
+    change_reason: Optional[str] = None
 
 
 class EvalDatasetDelete(BaseModel):
@@ -156,7 +168,8 @@ class EvalDatasetRead(EvalDatasetCreate):
 # ============================================================
 class EvalRunTrigger(BaseModel):
     version_id: UUID
-    triggered_by: str = "manual"  # manual ou pre_publish
+    triggered_by: str = "manual"  # manual, pre_publish ou targeted
+    dataset_ids: Optional[List[UUID]] = None
 
 
 class EvalCaseResultRead(BaseModel):
@@ -166,6 +179,8 @@ class EvalCaseResultRead(BaseModel):
     judge_reasoning: str
     tool_called: Optional[str] = None
     tool_call_valid: Optional[bool] = None
+    is_contaminated: Optional[bool] = False
+    contamination_reason: Optional[str] = None
     execution_time_ms: int
 
     class Config:
@@ -177,9 +192,15 @@ class EvalRunDetailRead(BaseModel):
     version_id: UUID
     prompt_id: int
     status: str
+    run_scope: Optional[str] = "full_suite"
     total_cases: int
     passed_cases: int
     approval_rate: float
+    refutation_total: Optional[int] = 0
+    refutation_passed: Optional[int] = 0
+    anti_case_total: Optional[int] = 0
+    anti_case_passed: Optional[int] = 0
+    contamination_count: Optional[int] = 0
     triggered_by: str
     started_at: datetime
     completed_at: Optional[datetime] = None
@@ -195,6 +216,10 @@ class EvalRunDetailRead(BaseModel):
 class PromptPublishRequest(BaseModel):
     version_id: UUID
     author_email: str
+    is_rollback: bool = False
+    applied_feedback_ids: List[str] = Field(default_factory=list)
+    target_feedback_client_id: Optional[str] = None
+    target_feedback_client_name: Optional[str] = None
 
 
 class PromptPublishResponse(BaseModel):
@@ -202,8 +227,10 @@ class PromptPublishResponse(BaseModel):
     message: str
     prompt_id: int
     version_label: str
-    approval_rate: float
+    approval_rate: Optional[float] = None
     published_at: datetime
+    is_rollback: bool = False
+    applied_feedbacks_count: int = 0
 
 
 class PromptRollbackRequest(BaseModel):
@@ -336,15 +363,27 @@ class ExperimentRunCompleteRequest(BaseModel):
 
 
 class PromptVersionHypothesisCreate(BaseModel):
-    version_id: Optional[UUID] = None
+    version_id: UUID
     prompt_id: int
     channel: str = "whatsapp"
     hypothesis_id: str
     round_mode: str = "APPLY"
     delta_p_summary: str
-    prereg_sha256: Optional[str] = None
-    run_id: Optional[str] = None
+    prereg_sha256: str
+    run_id: str
     author_email: str = "antigravity_agent"
+
+
+class ExecutePairedExperimentRequest(BaseModel):
+    prereg_sha256: str
+    control_version_id: UUID
+    treatment_version_id: UUID
+    dataset_ids: Optional[List[UUID]] = None
+    k_samples: Optional[int] = None
+    delta_p_summary: Optional[str] = None
+    author_email: str = "antigravity@mindflow-ia.com"
+    is_new_prompt_creation: bool = False
+    lower_tier_run_id: Optional[str] = None
 
 
 class GlobalEvalCaseCreate(BaseModel):
@@ -361,6 +400,8 @@ class GlobalEvalCaseCreate(BaseModel):
     forbid_tool_call: bool = False
     forbidden_literal_ids: List[str] = Field(default_factory=list)
     forbidden_symbolic_placeholders: List[str] = Field(default_factory=list)
+    required_text_terms: List[str] = Field(default_factory=list)
+    forbidden_text_terms: List[str] = Field(default_factory=list)
     created_by: str = "red_team_refuter"
 
 

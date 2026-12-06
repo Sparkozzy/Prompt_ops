@@ -34,6 +34,10 @@ async def create_eval_dataset_case(
         expected_tool_args=payload.expected_tool_args,
         forbidden_literal_ids=payload.forbidden_literal_ids,
         forbidden_symbolic_placeholders=payload.forbidden_symbolic_placeholders,
+        required_text_terms=payload.required_text_terms,
+        forbidden_text_terms=payload.forbidden_text_terms,
+        required_regex=payload.required_regex,
+        forbidden_regex=payload.forbidden_regex,
         is_active=True,
         created_at=get_utc_now()
     )
@@ -66,8 +70,11 @@ async def run_evaluations_batch(
     session: AsyncSession = Depends(get_db_session)
 ):
     """
-    Executa a bateria de avaliações completa para uma versão de prompt.
-    Calcula aprovação percentual e atualiza o eval_score na versão.
+    Executa bateria de avaliações para uma versão de prompt:
+    - Se `dataset_ids` for informado (`run_scope="targeted"`): executa apenas os casos selecionados
+      para validação rápida de rodada (NÃO sobrescreve `eval_score` global nem aprova a versão).
+    - Se `dataset_ids` for omitido (`run_scope="full_suite"`): executa toda a suíte ativa do prompt/canal
+      e atualiza `eval_score` e métricas de refutação/contaminação na versão.
     """
     stmt_v = select(PromptVersion).where(PromptVersion.id == payload.version_id)
     res_v = await session.execute(stmt_v)
@@ -75,33 +82,49 @@ async def run_evaluations_batch(
     if not version:
         raise HTTPException(status_code=404, detail="Versão não encontrada.")
 
-    # Busca casos de teste filtrando por prompt_id e opcionalmente canal
-    stmt_d = select(EvalDataset).where(
-        EvalDataset.prompt_id == version.prompt_id,
-        EvalDataset.is_active == True
-    )
-    if hasattr(version, "channel") and version.channel:
-        stmt_d = stmt_d.where(EvalDataset.channel == version.channel)
+    is_targeted = bool(payload.dataset_ids and len(payload.dataset_ids) > 0)
+    run_scope = "targeted" if is_targeted else "full_suite"
 
-    res_d = await session.execute(stmt_d)
-    cases = res_d.scalars().all()
-
-    # Fallback se não houver casos filtrados por canal específico
-    if not cases:
-        stmt_fallback = select(EvalDataset).where(
+    if is_targeted:
+        stmt_d = select(EvalDataset).where(
+            EvalDataset.prompt_id == version.prompt_id,
+            EvalDataset.is_active == True,
+            EvalDataset.id.in_(payload.dataset_ids),
+        )
+        res_d = await session.execute(stmt_d)
+        cases = res_d.scalars().all()
+        if not cases:
+            raise HTTPException(
+                status_code=404,
+                detail="Nenhum caso de teste ativo encontrado para os dataset_ids informados neste prompt.",
+            )
+    else:
+        stmt_d = select(EvalDataset).where(
             EvalDataset.prompt_id == version.prompt_id,
             EvalDataset.is_active == True
         )
-        res_fb = await session.execute(stmt_fallback)
-        cases = res_fb.scalars().all()
+        if hasattr(version, "channel") and version.channel:
+            stmt_d = stmt_d.where(EvalDataset.channel == version.channel)
 
-    if not cases:
-        raise HTTPException(status_code=400, detail="Nenhum caso de teste ativo cadastrado para este prompt.")
+        res_d = await session.execute(stmt_d)
+        cases = res_d.scalars().all()
+
+        if not cases:
+            stmt_fallback = select(EvalDataset).where(
+                EvalDataset.prompt_id == version.prompt_id,
+                EvalDataset.is_active == True
+            )
+            res_fb = await session.execute(stmt_fallback)
+            cases = res_fb.scalars().all()
+
+        if not cases:
+            raise HTTPException(status_code=400, detail="Nenhum caso de teste ativo cadastrado para este prompt.")
 
     run = EvalRun(
         version_id=version.id,
         prompt_id=version.prompt_id,
         status="running",
+        run_scope=run_scope,
         total_cases=len(cases),
         passed_cases=0,
         approval_rate=0.0,
@@ -113,7 +136,11 @@ async def run_evaluations_batch(
     await session.refresh(run)
 
     passed_count = 0
-    case_results = []
+    refutation_total = 0
+    refutation_passed = 0
+    anti_case_total = 0
+    anti_case_passed = 0
+    contamination_count = 0
 
     for c in cases:
         eval_result = await evaluate_single_turn_case(
@@ -131,37 +158,67 @@ async def run_evaluations_batch(
             forbidden_symbolic_placeholders=getattr(c, "forbidden_symbolic_placeholders", None) or [],
             forbid_tool_call=bool(getattr(c, "forbid_tool_call", False)),
             expected_tool_args=getattr(c, "expected_tool_args", None) or {},
+            required_text_terms=getattr(c, "required_text_terms", None) or [],
+            forbidden_text_terms=getattr(c, "forbidden_text_terms", None) or [],
+            required_regex=getattr(c, "required_regex", None) or [],
+            forbidden_regex=getattr(c, "forbidden_regex", None) or [],
         )
-        if eval_result["passed"]:
+        case_passed = bool(eval_result["passed"])
+        is_contam = bool(eval_result.get("is_contaminated", False))
+        if case_passed:
             passed_count += 1
+        if is_contam:
+            contamination_count += 1
+        if getattr(c, "is_refutation_case", False):
+            refutation_total += 1
+            if case_passed:
+                refutation_passed += 1
+        if getattr(c, "is_anti_case", False):
+            anti_case_total += 1
+            if case_passed:
+                anti_case_passed += 1
 
         case_item = EvalCaseResult(
             run_id=run.id,
             dataset_id=c.id,
-            passed=eval_result["passed"],
+            passed=case_passed,
             generated_response=eval_result["generated_response"],
             judge_reasoning=eval_result["judge_reasoning"],
             tool_called=eval_result.get("tool_called"),
             tool_call_valid=eval_result.get("tool_call_valid"),
+            is_contaminated=is_contam,
+            contamination_reason=eval_result.get("contamination_reason"),
             execution_time_ms=eval_result["execution_time_ms"]
         )
         session.add(case_item)
-        case_results.append(case_item)
 
     approval_rate = passed_count / len(cases)
     run.passed_cases = passed_count
     run.approval_rate = approval_rate
+    run.refutation_total = refutation_total
+    run.refutation_passed = refutation_passed
+    run.anti_case_total = anti_case_total
+    run.anti_case_passed = anti_case_passed
+    run.contamination_count = contamination_count
     run.status = "completed"
     run.completed_at = get_utc_now()
 
-    # Atualiza eval_score na versão
-    version.eval_score = approval_rate
-    if approval_rate >= 0.90:
-        version.status = "approved"
+    # Isolamento estrito de score: apenas suíte completa atualiza eval_score e status approved
+    if run_scope == "full_suite":
+        version.eval_score = approval_rate
+        all_refutations_ok = (refutation_passed == refutation_total)
+        if approval_rate >= 0.90 and all_refutations_ok and contamination_count == 0:
+            if version.status != "published":
+                version.status = "approved"
+        else:
+            if version.status == "draft":
+                version.status = "in_testing"
+    else:
+        if version.status == "draft":
+            version.status = "in_testing"
 
     await session.commit()
-    
-    # Recarrega o run com os cases relacionados via selectinload
+
     from sqlalchemy.orm import selectinload
     stmt_run = select(EvalRun).options(selectinload(EvalRun.cases)).where(EvalRun.id == run.id)
     result_run = await session.execute(stmt_run)
@@ -174,17 +231,36 @@ async def update_eval_dataset_case(
     payload: EvalDatasetUpdate,
     session: AsyncSession = Depends(get_db_session)
 ):
-    """Atualiza os dados de um caso de teste existente."""
+    """Atualiza os dados de um caso de teste existente com proteção Anti-Gaming em Casos de Refutação."""
     stmt = select(EvalDataset).where(EvalDataset.id == dataset_id)
     res = await session.execute(stmt)
     item = res.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="Caso de teste não encontrado.")
-    
+
+    if not payload.updated_by or not str(payload.updated_by).strip():
+        raise HTTPException(status_code=422, detail="O campo 'updated_by' é obrigatório para auditoria.")
+
+    # Guardrail Anti-Gaming (Salvaguardas S4/S5): impede rebaixar ou desativar caso de refutação sem aval humano explícito
+    downgrading_refutation = bool(item.is_refutation_case) and (
+        payload.is_refutation_case is False or payload.is_active is False
+    )
+    if downgrading_refutation and (not payload.human_approved or not (payload.change_reason or "").strip()):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Salvaguarda Anti-Gaming (S4/S5): Rebaixar ou desativar um Caso de Refutação exige "
+                "aprovação explícita do usuário ('human_approved=true' e 'change_reason' preenchido)."
+            ),
+        )
+
     update_data = payload.model_dump(exclude_unset=True)
+    update_data.pop("human_approved", None)
+    update_data.pop("change_reason", None)
     for field, value in update_data.items():
         setattr(item, field, value)
-        
+    item.updated_at = get_utc_now()
+
     await session.commit()
     await session.refresh(item)
     return item
@@ -194,6 +270,8 @@ async def update_eval_dataset_case(
 async def delete_eval_dataset_case(
     dataset_id: UUID,
     deleted_by: Optional[str] = Query(None, description="E-mail do usuário que solicitou a exclusão"),
+    human_approved: bool = Query(False, description="Confirmação explícita do usuário para excluir caso de refutação"),
+    change_reason: Optional[str] = Query(None, description="Motivo auditado da exclusão"),
     session: AsyncSession = Depends(get_db_session)
 ):
     """Desativa um caso de teste do dataset de avaliações registrando autoria (soft-delete)."""
@@ -202,8 +280,19 @@ async def delete_eval_dataset_case(
     item = res.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="Caso de teste não encontrado.")
-    
-    # Soft delete auditado
+
+    if not deleted_by or not str(deleted_by).strip():
+        raise HTTPException(status_code=422, detail="O parâmetro 'deleted_by' é obrigatório para exclusão auditada.")
+
+    if bool(item.is_refutation_case) and (not human_approved or not (change_reason or "").strip()):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Salvaguarda Anti-Gaming (S4/S5): Excluir um Caso de Refutação exige "
+                "aprovação explícita do usuário ('human_approved=true' e 'change_reason' preenchido)."
+            ),
+        )
+
     item.is_active = False
     item.deleted_by = deleted_by
     item.deleted_at = get_utc_now()
