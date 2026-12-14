@@ -15,3 +15,9 @@
   - pp/routers/evals.py: Adicionado 	ry/except em un_evaluations_batch para marcar EvalRun.status = "failed" em caso de erro e retornar 400 para BadRequestError em vez de 500 genérico.
 - **Motivo:** Evitar erro 500 Internal Server Error quando casos de eval possuem histórico longo excedendo o limite de contexto do modelo.
 - **Usuário:** Ryan Ferrari (via Antigravity).
+
+## [2026-12-14] - Observabilidade Sentinela e Healthcheck Real
+- **O que mudou:** Adicionado global exception handler (_notify_sentinel) e timeout de 2s nas checagens do /health/ready.
+- **Motivo:** Garantir notificação imediata ao Sentinela em erros 500 de entrada e detecção real de indisponibilidade do Redis.
+- **Usuário:** Ryan (via Antigravity)
+
