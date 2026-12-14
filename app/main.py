@@ -74,6 +74,7 @@ except Exception as mcp_mount_err:
     print(f"[PromptOps MCP Mount Warning] {mcp_mount_err}")
 
 @app.get("/health", tags=["Health"])
+@app.get("/health/live", tags=["Health"])
 async def health_check():
     """Verificação de integridade do serviço."""
     return {
@@ -82,6 +83,24 @@ async def health_check():
         "environment": settings.ENVIRONMENT,
         "eval_threshold": settings.EVAL_APPROVAL_THRESHOLD
     }
+
+@app.get("/health/ready", tags=["Health"])
+async def health_ready():
+    from fastapi.responses import JSONResponse
+    from arq import create_pool
+    from arq.connections import RedisSettings
+    import os
+    try:
+        raw_url = os.getenv("REDIS_URL", settings.REDIS_URL)
+        redis = await create_pool(RedisSettings.from_dsn(raw_url))
+        await redis.ping()
+        hb = await redis.get("worker:heartbeat:prompt_ops")
+        await redis.close()
+        if not hb:
+            return JSONResponse(status_code=503, content={"status": "not_ready", "service": "prompt_ops", "reason": "worker_heartbeat_missing"})
+        return {"status": "ready", "service": "prompt_ops", "worker_heartbeat": hb.decode() if isinstance(hb, bytes) else hb}
+    except Exception as e:
+        return JSONResponse(status_code=503, content={"status": "not_ready", "service": "prompt_ops", "error": str(e)})
 
 @app.get("/", tags=["Root"])
 async def root():

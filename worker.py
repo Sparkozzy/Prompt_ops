@@ -24,8 +24,15 @@ def get_redis_settings() -> RedisSettings:
     return RedisSettings.from_dsn(raw_url)
 
 
+from arq import cron
+from datetime import datetime, timezone
+
+async def worker_heartbeat(ctx):
+    await ctx["redis"].setex("worker:heartbeat:prompt_ops", 90, datetime.now(timezone.utc).isoformat())
+
 class WorkerSettings:
     functions = [run_evaluation_batch_task]
+    cron_jobs = [cron(worker_heartbeat, second={0, 30})]
     on_startup = startup
     on_shutdown = shutdown
     redis_settings = get_redis_settings()
