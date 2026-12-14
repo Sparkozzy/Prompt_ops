@@ -109,6 +109,44 @@ def render_prompt_template(template: str, variables: Optional[Dict[str, Any]] = 
 
     return rendered
 
+def _truncate_chat_history(
+    chat_history: List[Dict[str, Any]],
+    max_messages: int = 40,
+    max_total_chars: int = 120_000,
+    max_msg_chars: int = 20_000,
+) -> List[Dict[str, Any]]:
+    """Limita o histórico de chat por quantidade de turnos e orçamento de caracteres, evitando tool_calls órfãs."""
+    if not chat_history:
+        return []
+
+    recent = list(chat_history[-max_messages:])
+    while recent and recent[0].get("role") == "tool":
+        recent.pop(0)
+
+    selected: List[Dict[str, Any]] = []
+    total_chars = 0
+    for msg in reversed(recent):
+        raw_content = msg.get("content")
+        content_str = str(raw_content) if raw_content is not None else ""
+        if len(content_str) > max_msg_chars:
+            content_str = content_str[:max_msg_chars] + "\n...[truncado]"
+
+        msg_len = len(content_str)
+        if selected and total_chars + msg_len > max_total_chars:
+            break
+
+        total_chars += msg_len
+        item = dict(msg)
+        if raw_content is not None:
+            item["content"] = content_str
+        selected.append(item)
+
+    selected.reverse()
+    while selected and selected[0].get("role") == "tool":
+        selected.pop(0)
+    return selected
+
+
 async def generate_chat_response(
     system_prompt: str,
     user_message: str,
@@ -122,7 +160,8 @@ async def generate_chat_response(
     """Gera resposta via OpenAI com suporte a Function Calling real via servidores MCP."""
     client = get_openai_client()
     messages = [{"role": "system", "content": system_prompt or ""}]
-    for msg in chat_history:
+    bounded_history = _truncate_chat_history(chat_history)
+    for msg in bounded_history:
         role = msg.get("role", "user")
         m_item: Dict[str, Any] = {"role": role}
         raw_content = msg.get("content")
@@ -175,10 +214,14 @@ async def generate_chat_response(
             )
             tool_calls_executed.append(exec_res)
 
+            tool_output_str = str(exec_res.get("output", ""))
+            if len(tool_output_str) > 20_000:
+                tool_output_str = tool_output_str[:20_000] + "\n...[truncado]"
+
             messages.append({
                 "role": "tool",
                 "tool_call_id": tc.id,
-                "content": str(exec_res.get("output", ""))
+                "content": tool_output_str
             })
 
         # Segunda chamada ao modelo para formular a resposta final contextualizada com os dados da ferramenta

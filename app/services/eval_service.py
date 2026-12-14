@@ -2,7 +2,7 @@ import json
 import re
 import time
 from typing import Dict, Any, List, Optional
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, BadRequestError
 from app.config import settings
 from app.services.llm_service import get_openai_client, render_prompt_template, generate_chat_response
 from app.services.mcp_service import get_client_mcp_urls, get_client_tools_and_map
@@ -116,16 +116,31 @@ async def evaluate_single_turn_case(
     tools, tool_map = await get_client_tools_and_map(mcp_urls)
 
     # 2. Executa a resposta do modelo com suporte real a tools
-    resp = await generate_chat_response(
-        system_prompt=rendered_system_prompt,
-        user_message=user_msg,
-        chat_history=history,
-        model=model_name,
-        temperature=temperature,
-        tools=tools,
-        mcp_tool_map=tool_map,
-        version_id=version_id
-    )
+    try:
+        resp = await generate_chat_response(
+            system_prompt=rendered_system_prompt,
+            user_message=user_msg,
+            chat_history=history,
+            model=model_name,
+            temperature=temperature,
+            tools=tools,
+            mcp_tool_map=tool_map,
+            version_id=version_id
+        )
+    except BadRequestError as exc:
+        execution_time_ms = int((time.time() - start_time) * 1000)
+        return {
+            "passed": False,
+            "is_contaminated": False,
+            "contamination_reason": None,
+            "text_assertions_ok": False,
+            "text_violations": [],
+            "generated_response": "",
+            "judge_reasoning": f"Erro de requisição OpenAI (BadRequestError): {exc}",
+            "tool_called": None,
+            "tool_call_valid": False if requires_tool else None,
+            "execution_time_ms": execution_time_ms,
+        }
     generated_text = resp["content"]
     tool_calls_executed = resp.get("tool_calls_executed", [])
 
@@ -164,9 +179,9 @@ async def evaluate_single_turn_case(
     # 4. Formata o sumário de histórico recente e tools para contextualizar o LLM Juiz
     if history:
         history_lines = []
-        for h in history:
+        for h in history[-30:]:
             role = h.get("role", "desconhecido")
-            cnt = h.get("content") or ""
+            cnt = (h.get("content") or "")[:2000]
             tc = h.get("tool_calls")
             if tc:
                 names = [c.get("function", {}).get("name") or c.get("name") for c in tc]
@@ -205,17 +220,22 @@ async def evaluate_single_turn_case(
         f"### Critério Esperado (Rubrica de Avaliação):\n{expected_criteria}"
     )
 
-    judge_response = await client.chat.completions.create(
-        model=settings.EVAL_JUDGE_MODEL,
-        messages=[
-            {"role": "system", "content": judge_system_prompt},
-            {"role": "user", "content": judge_user_content}
-        ],
-        response_format={"type": "json_object"},
-        temperature=0.1
-    )
-
-    judge_eval = json.loads(judge_response.choices[0].message.content or "{}")
+    try:
+        judge_response = await client.chat.completions.create(
+            model=settings.EVAL_JUDGE_MODEL,
+            messages=[
+                {"role": "system", "content": judge_system_prompt},
+                {"role": "user", "content": judge_user_content}
+            ],
+            response_format={"type": "json_object"},
+            temperature=0.1
+        )
+        judge_eval = json.loads(judge_response.choices[0].message.content or "{}")
+    except BadRequestError as exc:
+        judge_eval = {
+            "passed": False,
+            "reasoning": f"Erro no LLM Juiz (BadRequestError): {exc}",
+        }
     passed = bool(judge_eval.get("passed", False))
     reasoning = judge_eval.get("reasoning", "Sem justificativa.")
     execution_time_ms = int((time.time() - start_time) * 1000)

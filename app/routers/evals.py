@@ -2,6 +2,7 @@ import asyncio
 from typing import List, Optional
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
+from openai import BadRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
 from app.database import get_db_session
@@ -142,55 +143,66 @@ async def run_evaluations_batch(
     anti_case_passed = 0
     contamination_count = 0
 
-    for c in cases:
-        eval_result = await evaluate_single_turn_case(
-            prompt_text=version.prompt_text,
-            model_name=version.model_name,
-            temperature=version.temperature,
-            case_input=c.input_data,
-            expected_criteria=c.expected_criteria,
-            prompt_id=version.prompt_id,
-            client_id=version.client_id,
-            requires_tool=c.requires_tool,
-            expected_tool_name=c.expected_tool_name,
-            version_id=version.id,
-            forbidden_literal_ids=getattr(c, "forbidden_literal_ids", None) or [],
-            forbidden_symbolic_placeholders=getattr(c, "forbidden_symbolic_placeholders", None) or [],
-            forbid_tool_call=bool(getattr(c, "forbid_tool_call", False)),
-            expected_tool_args=getattr(c, "expected_tool_args", None) or {},
-            required_text_terms=getattr(c, "required_text_terms", None) or [],
-            forbidden_text_terms=getattr(c, "forbidden_text_terms", None) or [],
-            required_regex=getattr(c, "required_regex", None) or [],
-            forbidden_regex=getattr(c, "forbidden_regex", None) or [],
-        )
-        case_passed = bool(eval_result["passed"])
-        is_contam = bool(eval_result.get("is_contaminated", False))
-        if case_passed:
-            passed_count += 1
-        if is_contam:
-            contamination_count += 1
-        if getattr(c, "is_refutation_case", False):
-            refutation_total += 1
+    try:
+        for c in cases:
+            eval_result = await evaluate_single_turn_case(
+                prompt_text=version.prompt_text,
+                model_name=version.model_name,
+                temperature=version.temperature,
+                case_input=c.input_data,
+                expected_criteria=c.expected_criteria,
+                prompt_id=version.prompt_id,
+                client_id=version.client_id,
+                requires_tool=c.requires_tool,
+                expected_tool_name=c.expected_tool_name,
+                version_id=version.id,
+                forbidden_literal_ids=getattr(c, "forbidden_literal_ids", None) or [],
+                forbidden_symbolic_placeholders=getattr(c, "forbidden_symbolic_placeholders", None) or [],
+                forbid_tool_call=bool(getattr(c, "forbid_tool_call", False)),
+                expected_tool_args=getattr(c, "expected_tool_args", None) or {},
+                required_text_terms=getattr(c, "required_text_terms", None) or [],
+                forbidden_text_terms=getattr(c, "forbidden_text_terms", None) or [],
+                required_regex=getattr(c, "required_regex", None) or [],
+                forbidden_regex=getattr(c, "forbidden_regex", None) or [],
+            )
+            case_passed = bool(eval_result["passed"])
+            is_contam = bool(eval_result.get("is_contaminated", False))
             if case_passed:
-                refutation_passed += 1
-        if getattr(c, "is_anti_case", False):
-            anti_case_total += 1
-            if case_passed:
-                anti_case_passed += 1
+                passed_count += 1
+            if is_contam:
+                contamination_count += 1
+            if getattr(c, "is_refutation_case", False):
+                refutation_total += 1
+                if case_passed:
+                    refutation_passed += 1
+            if getattr(c, "is_anti_case", False):
+                anti_case_total += 1
+                if case_passed:
+                    anti_case_passed += 1
 
-        case_item = EvalCaseResult(
-            run_id=run.id,
-            dataset_id=c.id,
-            passed=case_passed,
-            generated_response=eval_result["generated_response"],
-            judge_reasoning=eval_result["judge_reasoning"],
-            tool_called=eval_result.get("tool_called"),
-            tool_call_valid=eval_result.get("tool_call_valid"),
-            is_contaminated=is_contam,
-            contamination_reason=eval_result.get("contamination_reason"),
-            execution_time_ms=eval_result["execution_time_ms"]
-        )
-        session.add(case_item)
+            case_item = EvalCaseResult(
+                run_id=run.id,
+                dataset_id=c.id,
+                passed=case_passed,
+                generated_response=eval_result["generated_response"],
+                judge_reasoning=eval_result["judge_reasoning"],
+                tool_called=eval_result.get("tool_called"),
+                tool_call_valid=eval_result.get("tool_call_valid"),
+                is_contaminated=is_contam,
+                contamination_reason=eval_result.get("contamination_reason"),
+                execution_time_ms=eval_result["execution_time_ms"]
+            )
+            session.add(case_item)
+    except BadRequestError as exc:
+        run.status = "failed"
+        run.completed_at = get_utc_now()
+        await session.commit()
+        raise HTTPException(status_code=400, detail=f"Erro de requisição ao provedor LLM: {exc}")
+    except Exception as exc:
+        run.status = "failed"
+        run.completed_at = get_utc_now()
+        await session.commit()
+        raise HTTPException(status_code=500, detail=f"Falha ao executar bateria de avaliações: {exc}")
 
     approval_rate = passed_count / len(cases)
     run.passed_cases = passed_count
