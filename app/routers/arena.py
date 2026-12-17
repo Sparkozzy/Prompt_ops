@@ -8,6 +8,7 @@ from app.database import get_db_session
 from app.models import PromptVersion
 from app.schemas import ArenaSingleTestRequest, ArenaCompareRequest, ArenaTurnResponse
 from app.services.llm_service import generate_chat_response, render_prompt_template
+from app.services.cost_service import record_ledger_usage_async
 
 router = APIRouter(prefix="/arena", tags=["Arena"])
 
@@ -41,6 +42,15 @@ async def test_single_prompt(
         version_id=version.id
     )
     latency_ms = int((time.time() - start_time) * 1000)
+    if chat_result.get("_usage"):
+        await record_ledger_usage_async(
+            client_id=str(version.client_id) if version.client_id else "internal",
+            operation="arena_single",
+            usage=chat_result["_usage"],
+            channel=getattr(version, "channel", None),
+            execution_id=str(version.id),
+            requested_model=version.model_name,
+        )
 
     # Converte os tool_calls para o schema ToolCallDetail
     from app.schemas import ToolCallDetail
@@ -108,6 +118,15 @@ async def test_compare_prompts(
             version_id=ver.id
         )
         latency = int((time.time() - start) * 1000)
+        if res.get("_usage"):
+            await record_ledger_usage_async(
+                client_id=str(ver.client_id) if ver.client_id else "internal",
+                operation="arena_compare",
+                usage=res["_usage"],
+                channel=getattr(ver, "channel", None),
+                execution_id=str(ver.id),
+                requested_model=ver.model_name,
+            )
         formatted_tools = [
             ToolCallDetail(
                 tool_name=t["tool_name"],

@@ -35,6 +35,7 @@ from app.services.science_service import (
     sync_scientific_docs_in_db,
 )
 from app.services.eval_service import evaluate_single_turn_case
+from app.services.cost_service import record_ledger_usage_async
 import hashlib
 
 router = APIRouter(prefix="/science", tags=["Prompt Science (M-SPEM v2)"])
@@ -431,6 +432,8 @@ async def execute_paired_experiment(
         round_mode=prereg.round_mode,
         domain_id=prereg.domain_id,
         prompt_id=treat.prompt_id,
+        client_id=str(treat.client_id) if treat.client_id else None,
+        service_name="prompt_ops",
         channel=treat.channel,
         model_name=treat.model_name,
         temperature=treat.temperature,
@@ -467,12 +470,27 @@ async def execute_paired_experiment(
         )
 
     outcomes, raw_cases = [], []
+    sci_prompt_tok = 0
+    sci_comp_tok = 0
+    sci_cached_tok = 0
+    sci_ctrl_cost = 0.0
+    sci_treat_cost = 0.0
+    sci_judge_model = None
     try:
         for c in cases:
             cp = tp = ca = cb = 0
             for _ in range(k):
                 ce = await _run(ctrl, c)
                 te = await _run(treat, c)
+                cu = ce.get("usage") or {}
+                tu = te.get("usage") or {}
+                sci_prompt_tok += int(cu.get("prompt_tokens", 0) or 0) + int(tu.get("prompt_tokens", 0) or 0)
+                sci_comp_tok += int(cu.get("completion_tokens", 0) or 0) + int(tu.get("completion_tokens", 0) or 0)
+                sci_cached_tok += int(cu.get("cached_tokens", 0) or 0) + int(tu.get("cached_tokens", 0) or 0)
+                sci_ctrl_cost += float(cu.get("cost_usd", 0.0) or 0.0)
+                sci_treat_cost += float(tu.get("cost_usd", 0.0) or 0.0)
+                if tu.get("judge_model"):
+                    sci_judge_model = tu["judge_model"]
                 cp += int(ce["passed"])
                 tp += int(te["passed"])
                 reason = te.get("contamination_reason") or ""
@@ -497,7 +515,29 @@ async def execute_paired_experiment(
     run_row.status = "completed"
     run_row.stats_json = stats
     run_row.manifest_json = {"cases": raw_cases, "lower_tier_run_id": payload.lower_tier_run_id}
+    run_row.judge_model = sci_judge_model
+    run_row.prompt_tokens = sci_prompt_tok
+    run_row.completion_tokens = sci_comp_tok
+    run_row.cached_tokens = sci_cached_tok
+    run_row.control_cost_usd = round(sci_ctrl_cost, 8)
+    run_row.treatment_cost_usd = round(sci_treat_cost, 8)
+    run_row.cost_usd = round(sci_ctrl_cost + sci_treat_cost, 8)
     run_row.completed_at = get_utc_now()
+
+    await record_ledger_usage_async(
+        client_id=str(treat.client_id) if treat.client_id else "internal",
+        operation="science_paired",
+        usage={
+            "model": treat.model_name,
+            "prompt_tokens": sci_prompt_tok,
+            "completion_tokens": sci_comp_tok,
+            "cached_tokens": sci_cached_tok,
+            "cost_usd": round(sci_ctrl_cost + sci_treat_cost, 8),
+        },
+        channel=treat.channel,
+        execution_id=run_id,
+        requested_model=treat.model_name,
+    )
 
     session.add(HypothesisEvent(
         event_id=f"evt-rep-{run_id}",
@@ -508,6 +548,8 @@ async def execute_paired_experiment(
         round_mode=prereg.round_mode,
         domain_id=prereg.domain_id,
         prompt_id=treat.prompt_id,
+        client_id=str(treat.client_id) if treat.client_id else None,
+        service_name="prompt_ops",
         channel=treat.channel,
         model_name=treat.model_name,
         temperature=treat.temperature,

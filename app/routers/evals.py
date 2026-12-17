@@ -9,6 +9,7 @@ from app.database import get_db_session
 from app.models import EvalDataset, EvalRun, EvalCaseResult, PromptVersion, get_utc_now
 from app.schemas import EvalDatasetCreate, EvalDatasetUpdate, EvalDatasetRead, EvalRunTrigger, EvalRunDetailRead
 from app.services.eval_service import evaluate_single_turn_case
+from app.services.cost_service import record_ledger_usage_async
 
 router = APIRouter(prefix="/evals", tags=["Evaluations"])
 
@@ -124,6 +125,9 @@ async def run_evaluations_batch(
     run = EvalRun(
         version_id=version.id,
         prompt_id=version.prompt_id,
+        client_id=str(version.client_id) if version.client_id else None,
+        service_name="prompt_ops",
+        model=version.model_name,
         status="running",
         run_scope=run_scope,
         total_cases=len(cases),
@@ -142,6 +146,13 @@ async def run_evaluations_batch(
     anti_case_total = 0
     anti_case_passed = 0
     contamination_count = 0
+    total_prompt_tok = 0
+    total_comp_tok = 0
+    total_cached_tok = 0
+    total_agent_cost = 0.0
+    total_judge_cost = 0.0
+    eff_model_seen = version.model_name
+    eff_judge_seen = None
 
     try:
         for c in cases:
@@ -180,6 +191,17 @@ async def run_evaluations_batch(
                 if case_passed:
                     anti_case_passed += 1
 
+            u = eval_result.get("usage") or {}
+            total_prompt_tok += int(u.get("prompt_tokens", 0) or 0)
+            total_comp_tok += int(u.get("completion_tokens", 0) or 0)
+            total_cached_tok += int(u.get("cached_tokens", 0) or 0)
+            total_agent_cost += float(u.get("agent_cost_usd", 0.0) or 0.0)
+            total_judge_cost += float(u.get("judge_cost_usd", 0.0) or 0.0)
+            if u.get("model"):
+                eff_model_seen = u["model"]
+            if u.get("judge_model"):
+                eff_judge_seen = u["judge_model"]
+
             case_item = EvalCaseResult(
                 run_id=run.id,
                 dataset_id=c.id,
@@ -190,7 +212,23 @@ async def run_evaluations_batch(
                 tool_call_valid=eval_result.get("tool_call_valid"),
                 is_contaminated=is_contam,
                 contamination_reason=eval_result.get("contamination_reason"),
-                execution_time_ms=eval_result["execution_time_ms"]
+                execution_time_ms=eval_result["execution_time_ms"],
+                client_id=str(version.client_id) if version.client_id else None,
+                service_name="prompt_ops",
+                model=u.get("model"),
+                judge_model=u.get("judge_model"),
+                agent_prompt_tokens=int(u.get("agent_prompt_tokens", 0) or 0),
+                agent_completion_tokens=int(u.get("agent_completion_tokens", 0) or 0),
+                agent_cached_tokens=int(u.get("agent_cached_tokens", 0) or 0),
+                agent_cost_usd=float(u.get("agent_cost_usd", 0.0) or 0.0),
+                judge_prompt_tokens=int(u.get("judge_prompt_tokens", 0) or 0),
+                judge_completion_tokens=int(u.get("judge_completion_tokens", 0) or 0),
+                judge_cached_tokens=int(u.get("judge_cached_tokens", 0) or 0),
+                judge_cost_usd=float(u.get("judge_cost_usd", 0.0) or 0.0),
+                prompt_tokens=int(u.get("prompt_tokens", 0) or 0),
+                completion_tokens=int(u.get("completion_tokens", 0) or 0),
+                cached_tokens=int(u.get("cached_tokens", 0) or 0),
+                cost_usd=float(u.get("cost_usd", 0.0) or 0.0),
             )
             session.add(case_item)
     except BadRequestError as exc:
@@ -212,8 +250,31 @@ async def run_evaluations_batch(
     run.anti_case_total = anti_case_total
     run.anti_case_passed = anti_case_passed
     run.contamination_count = contamination_count
+    run.model = eff_model_seen
+    run.judge_model = eff_judge_seen
+    run.prompt_tokens = total_prompt_tok
+    run.completion_tokens = total_comp_tok
+    run.cached_tokens = total_cached_tok
+    run.agent_cost_usd = round(total_agent_cost, 8)
+    run.judge_cost_usd = round(total_judge_cost, 8)
+    run.cost_usd = round(total_agent_cost + total_judge_cost, 8)
     run.status = "completed"
     run.completed_at = get_utc_now()
+
+    await record_ledger_usage_async(
+        client_id=str(version.client_id) if version.client_id else "internal",
+        operation="eval_run_batch",
+        usage={
+            "model": eff_model_seen,
+            "prompt_tokens": total_prompt_tok,
+            "completion_tokens": total_comp_tok,
+            "cached_tokens": total_cached_tok,
+            "cost_usd": round(total_agent_cost + total_judge_cost, 8),
+        },
+        channel=getattr(version, "channel", None),
+        execution_id=str(run.id),
+        requested_model=version.model_name,
+    )
 
     # Isolamento estrito de score: apenas suíte completa atualiza eval_score e status approved
     if run_scope == "full_suite":

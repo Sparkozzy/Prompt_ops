@@ -3,6 +3,7 @@ import difflib
 from typing import Dict, Any, List, Optional
 from openai import AsyncOpenAI
 from app.config import settings
+from app.services.cost_service import extract_usage_from_response, merge_usage, record_ledger_usage_async
 
 from datetime import datetime
 
@@ -231,18 +232,30 @@ async def generate_chat_response(
             temperature=temperature
         )
         final_choice = second_resp.choices[0]
+        u1 = extract_usage_from_response(response, fallback_model=model)
+        u2 = extract_usage_from_response(second_resp, fallback_model=model)
+        total_u = merge_usage(u1, u2)
         return {
             "content": final_choice.message.content or "",
             "tool_calls_executed": tool_calls_executed,
-            "tokens_input": (response.usage.prompt_tokens if response.usage else 0) + (second_resp.usage.prompt_tokens if second_resp.usage else 0),
-            "tokens_output": (response.usage.completion_tokens if response.usage else 0) + (second_resp.usage.completion_tokens if second_resp.usage else 0)
+            "tokens_input": total_u["prompt_tokens"],
+            "tokens_output": total_u["completion_tokens"],
+            "cached_tokens": total_u["cached_tokens"],
+            "effective_model": total_u["model"],
+            "cost_usd": total_u["cost_usd"],
+            "_usage": total_u,
         }
 
+    u1 = extract_usage_from_response(response, fallback_model=model)
     return {
         "content": choice.message.content or "",
         "tool_calls_executed": [],
-        "tokens_input": response.usage.prompt_tokens if response.usage else 0,
-        "tokens_output": response.usage.completion_tokens if response.usage else 0,
+        "tokens_input": u1["prompt_tokens"],
+        "tokens_output": u1["completion_tokens"],
+        "cached_tokens": u1["cached_tokens"],
+        "effective_model": u1["model"],
+        "cost_usd": u1["cost_usd"],
+        "_usage": u1,
     }
 
 DEFAULT_CORPORATE_ACTIVE_MEMORY_XML = """<memoria_ativa versao="2.0" escopo="prompts_de_clientes_tabela_prompts" gerada_por="prompt_science/score.py">
@@ -529,6 +542,7 @@ async def generate_prompt_meta_suggestion(
 
     # Loop ReAct / Tool Calling On-Demand (até 6 rodadas de consulta/execução de ferramentas caso necessário)
     response = None
+    copilot_usage = None
     for round_idx in range(6):
         response = await client.chat.completions.create(
             model="gpt-4o",
@@ -538,6 +552,7 @@ async def generate_prompt_meta_suggestion(
             response_format={"type": "json_object"},
             temperature=0.2,
         )
+        copilot_usage = merge_usage(copilot_usage, extract_usage_from_response(response, fallback_model="gpt-4o"))
         choice = response.choices[0]
         tool_calls = getattr(choice.message, "tool_calls", None)
         if not tool_calls:
@@ -571,6 +586,17 @@ async def generate_prompt_meta_suggestion(
             messages=messages,
             response_format={"type": "json_object"},
             temperature=0.2,
+        )
+        copilot_usage = merge_usage(copilot_usage, extract_usage_from_response(response, fallback_model="gpt-4o"))
+
+    if copilot_usage:
+        await record_ledger_usage_async(
+            client_id=client_id,
+            operation="copilot_suggest",
+            usage=copilot_usage,
+            channel=channel,
+            execution_id=str(version_id) if version_id else None,
+            requested_model="gpt-4o",
         )
 
     raw_content = (response.choices[0].message.content if response else None) or "{}"

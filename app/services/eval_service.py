@@ -5,6 +5,7 @@ from typing import Dict, Any, List, Optional
 from openai import AsyncOpenAI, BadRequestError
 from app.config import settings
 from app.services.llm_service import get_openai_client, render_prompt_template, generate_chat_response
+from app.services.cost_service import extract_usage_from_response
 from app.services.mcp_service import get_client_mcp_urls, get_client_tools_and_map
 
 
@@ -230,8 +231,10 @@ async def evaluate_single_turn_case(
             response_format={"type": "json_object"},
             temperature=0.1
         )
+        judge_usage = extract_usage_from_response(judge_response, fallback_model=settings.EVAL_JUDGE_MODEL)
         judge_eval = json.loads(judge_response.choices[0].message.content or "{}")
     except BadRequestError as exc:
+        judge_usage = {"model": settings.EVAL_JUDGE_MODEL, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "cost_usd": 0.0}
         judge_eval = {
             "passed": False,
             "reasoning": f"Erro no LLM Juiz (BadRequestError): {exc}",
@@ -281,6 +284,18 @@ async def evaluate_single_turn_case(
         passed = False
         reasoning = f"REPROVADO EM ASSERÇÃO DETERMINÍSTICA DE TEXTO: {' '.join(text_violations)} | {reasoning}"
 
+    agent_usage = resp.get("_usage") or {
+        "model": resp.get("effective_model") or model_name,
+        "prompt_tokens": int(resp.get("tokens_input", 0) or 0),
+        "completion_tokens": int(resp.get("tokens_output", 0) or 0),
+        "cached_tokens": int(resp.get("cached_tokens", 0) or 0),
+        "cost_usd": float(resp.get("cost_usd", 0.0) or 0.0),
+    }
+    total_prompt_tokens = int(agent_usage["prompt_tokens"]) + int(judge_usage["prompt_tokens"])
+    total_completion_tokens = int(agent_usage["completion_tokens"]) + int(judge_usage["completion_tokens"])
+    total_cached_tokens = int(agent_usage["cached_tokens"]) + int(judge_usage["cached_tokens"])
+    total_cost_usd = round(float(agent_usage["cost_usd"]) + float(judge_usage["cost_usd"]), 8)
+
     return {
         "passed": passed,
         "is_contaminated": is_contaminated,
@@ -291,5 +306,21 @@ async def evaluate_single_turn_case(
         "judge_reasoning": reasoning,
         "tool_called": tool_called_name,
         "tool_call_valid": tool_call_valid,
-        "execution_time_ms": execution_time_ms
+        "execution_time_ms": execution_time_ms,
+        "usage": {
+            "model": agent_usage["model"],
+            "judge_model": judge_usage["model"],
+            "agent_prompt_tokens": int(agent_usage["prompt_tokens"]),
+            "agent_completion_tokens": int(agent_usage["completion_tokens"]),
+            "agent_cached_tokens": int(agent_usage["cached_tokens"]),
+            "agent_cost_usd": float(agent_usage["cost_usd"]),
+            "judge_prompt_tokens": int(judge_usage["prompt_tokens"]),
+            "judge_completion_tokens": int(judge_usage["completion_tokens"]),
+            "judge_cached_tokens": int(judge_usage["cached_tokens"]),
+            "judge_cost_usd": float(judge_usage["cost_usd"]),
+            "prompt_tokens": total_prompt_tokens,
+            "completion_tokens": total_completion_tokens,
+            "cached_tokens": total_cached_tokens,
+            "cost_usd": total_cost_usd,
+        },
     }
