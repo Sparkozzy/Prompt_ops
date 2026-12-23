@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from openai import BadRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
+from app.config import settings
 from app.database import get_db_session
 from app.models import EvalDataset, EvalRun, EvalCaseResult, PromptVersion, get_utc_now
 from app.schemas import EvalDatasetCreate, EvalDatasetUpdate, EvalDatasetRead, EvalRunTrigger, EvalRunDetailRead
