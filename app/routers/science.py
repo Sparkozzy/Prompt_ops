@@ -546,8 +546,6 @@ async def execute_paired_experiment(
         round_mode=prereg.round_mode,
         domain_id=prereg.domain_id,
         prompt_id=treat.prompt_id,
-        client_id=str(treat.client_id) if treat.client_id else None,
-        service_name="prompt_ops",
         channel=treat.channel,
         model_name=treat.model_name,
         temperature=treat.temperature,
