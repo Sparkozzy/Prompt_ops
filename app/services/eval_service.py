@@ -80,6 +80,9 @@ def check_text_assertions(
     return (len(violations) == 0), violations
 
 
+_SIDE_EFFECT_TOOLS = {"createScheduling", "schedule_appointment", "make_phone_call", "send_whatsapp_message"}
+
+
 async def evaluate_single_turn_case(
     prompt_text: str,
     model_name: str,
@@ -99,6 +102,10 @@ async def evaluate_single_turn_case(
     forbidden_text_terms: Optional[List[str]] = None,
     required_regex: Optional[List[str]] = None,
     forbidden_regex: Optional[List[str]] = None,
+    reference_now: Optional[Any] = None,
+    preloaded_mcp: Optional[Any] = None,
+    prompt_cache_key: Optional[str] = None,
+    service_tier: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Executa a inferência de um caso de teste conectando aos servidores MCP reais,
@@ -110,13 +117,58 @@ async def evaluate_single_turn_case(
     variables = case_input.get("variables", {})
     history = case_input.get("chat_history", [])
 
-    rendered_system_prompt = render_prompt_template(prompt_text, variables)
+    rendered_system_prompt = render_prompt_template(prompt_text, variables, reference_now=reference_now)
 
-    # 1. Carrega as tools reais dos servidores MCP configurados para este cliente/prompt
-    mcp_urls = await get_client_mcp_urls(prompt_id=prompt_id, client_id=client_id)
-    tools, tool_map = await get_client_tools_and_map(mcp_urls)
+    # 1. Carrega as tools reais dos servidores MCP (ou reutiliza pré-carga do lote)
+    if preloaded_mcp is not None:
+        tools, tool_map = preloaded_mcp
+    else:
+        mcp_urls = await get_client_mcp_urls(prompt_id=prompt_id, client_id=client_id)
+        tools, tool_map = await get_client_tools_and_map(mcp_urls)
 
-    # 2. Executa a resposta do modelo com suporte real a tools
+    def _first_turn_validator(parsed_tcs: List[Dict[str, Any]], _content: str):
+        if forbid_tool_call and parsed_tcs:
+            return (
+                False,
+                f"REPROVADO EM ANTI-CASO (Falso Positivo / Sobre-disparo): a tool '{parsed_tcs[0]['tool_name']}' foi acionada quando forbid_tool_call=True.",
+                parsed_tcs[0]["tool_name"],
+                False,
+            )
+        contam, c_reason = check_contamination_in_tool_calls(
+            tool_calls_executed=parsed_tcs,
+            forbidden_literal_ids=forbidden_literal_ids,
+            forbidden_symbolic_placeholders=forbidden_symbolic_placeholders,
+        )
+        if contam:
+            return (
+                False,
+                f"REPROVADO POR CONTAMINAÇÃO: {c_reason}",
+                parsed_tcs[0]["tool_name"] if parsed_tcs else None,
+                False,
+            )
+        if requires_tool:
+            names = [t["tool_name"] for t in parsed_tcs]
+            if not names:
+                return (False, f"A ferramenta obrigatória '{expected_tool_name}' não foi acionada.", None, False)
+            if expected_tool_name and expected_tool_name not in names:
+                return (False, f"A ferramenta esperada era '{expected_tool_name}', mas foi acionada '{names[0]}'.", names[0], False)
+            for n in names:
+                if n != expected_tool_name and n in _SIDE_EFFECT_TOOLS:
+                    return (False, f"Chamada paralela indevida à tool com efeito colateral '{n}'.", n, False)
+        if expected_tool_args and parsed_tcs:
+            target_tc = next((t for t in parsed_tcs if expected_tool_name and t["tool_name"] == expected_tool_name), parsed_tcs[0])
+            t_in = target_tc.get("input") or {}
+            for k, exp_v in expected_tool_args.items():
+                if str(t_in.get(k)) != str(exp_v):
+                    return (
+                        False,
+                        f"Critério Positivo S5 violado no argumento '{k}': esperado='{exp_v}', recebido='{t_in.get(k)}'.",
+                        target_tc["tool_name"],
+                        False,
+                    )
+        return (True, None, None, None)
+
+    # 2. Executa a resposta do modelo com suporte real a tools e curto-circuito pós-Turno 1
     try:
         resp = await generate_chat_response(
             system_prompt=rendered_system_prompt,
@@ -126,7 +178,10 @@ async def evaluate_single_turn_case(
             temperature=temperature,
             tools=tools,
             mcp_tool_map=tool_map,
-            version_id=version_id
+            version_id=version_id,
+            prompt_cache_key=prompt_cache_key,
+            service_tier=service_tier,
+            first_turn_validator=_first_turn_validator,
         )
     except BadRequestError as exc:
         execution_time_ms = int((time.time() - start_time) * 1000)
@@ -201,78 +256,12 @@ async def evaluate_single_turn_case(
     else:
         tools_summary = "Nenhuma ferramenta (tool) foi acionada pelo assistente nesta interação."
 
-    # 5. LLM Juiz avalia a resposta e as ferramentas executadas contra a rubrica
-    client = get_openai_client()
-    judge_system_prompt = (
-        "Você é um LLM Juiz imparcial e rigoroso da MindFlow. "
-        "Sua função é avaliar se as ferramentas executadas e a resposta final formulada pelo assistente "
-        "atenderam estritamente aos critérios esperados de negócio (rubrica), considerando o histórico recente da conversa. "
-        "Se o critério exigir acionamento de uma tool específica e ela não tiver sido executada, você DEVE reprovar. "
-        "Se o critério proibir acionamento de tool (anti-caso) ou proibir repetição desnecessária de perguntas já respondidas no histórico, aplique o rigor exigido. "
-        "Você deve retornar APENAS um JSON no formato: "
-        '{"passed": true/false, "score": 0.0-1.0, "reasoning": "explicação concisa e objetiva"}'
-    )
-
-    judge_user_content = (
-        f"### Histórico Recente da Conversa (Contexto Prévio):\n{chat_history_summary}\n\n"
-        f"### Mensagem Atual do Usuário / Lead:\n{user_msg}\n\n"
-        f"### Ações de Ferramentas (MCP) Executadas no Turno Atual:\n{tools_summary}\n\n"
-        f"### Resposta Final Gerada pelo Bot no Turno Atual:\n{generated_text}\n\n"
-        f"### Critério Esperado (Rubrica de Avaliação):\n{expected_criteria}"
-    )
-
-    try:
-        judge_response = await client.chat.completions.create(
-            model=settings.EVAL_JUDGE_MODEL,
-            messages=[
-                {"role": "system", "content": judge_system_prompt},
-                {"role": "user", "content": judge_user_content}
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.1
-        )
-        judge_usage = extract_usage_from_response(judge_response, fallback_model=settings.EVAL_JUDGE_MODEL)
-        judge_eval = json.loads(judge_response.choices[0].message.content or "{}")
-    except BadRequestError as exc:
-        judge_usage = {"model": settings.EVAL_JUDGE_MODEL, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "cost_usd": 0.0}
-        judge_eval = {
-            "passed": False,
-            "reasoning": f"Erro no LLM Juiz (BadRequestError): {exc}",
-        }
-    passed = bool(judge_eval.get("passed", False))
-    reasoning = judge_eval.get("reasoning", "Sem justificativa.")
-    execution_time_ms = int((time.time() - start_time) * 1000)
-
-    # Regra estrita: se era Anti-Caso (forbid_tool_call) e disparou tool, reprova por Falso Positivo
-    if forbid_tool_call and tool_calls_executed:
-        passed = False
-        reasoning = f"REPROVADO EM ANTI-CASO (Falso Positivo / Sobre-disparo): a tool '{tool_called_name}' foi acionada quando forbid_tool_call=True. | {reasoning}"
-
-    # Regra estrita: se uma tool era requerida e não foi acionada com sucesso, reprova
-    if requires_tool and not tool_call_valid:
-        passed = False
-        if not tool_calls_executed:
-            reasoning = f"A ferramenta obrigatória '{expected_tool_name}' não foi acionada. {reasoning}"
-        elif args_mismatch_reason:
-            reasoning = f"{args_mismatch_reason} | {reasoning}"
-        else:
-            reasoning = f"A ferramenta esperada era '{expected_tool_name}', mas foi acionada '{tool_called_name}'. {reasoning}"
-
-    if args_mismatch_reason and passed:
-        passed = False
-        reasoning = f"{args_mismatch_reason} | {reasoning}"
-
-    # Regra estrita de Prompt Science: detecção de contaminação Tipo A ou Tipo B
+    # 4.5. Travas determinísticas PRÉ-JUIZ (economiza 100% do Juiz quando já reprovado)
     is_contaminated, contamination_reason = check_contamination_in_tool_calls(
         tool_calls_executed=tool_calls_executed,
         forbidden_literal_ids=forbidden_literal_ids,
         forbidden_symbolic_placeholders=forbidden_symbolic_placeholders
     )
-    if is_contaminated:
-        passed = False
-        reasoning = f"REPROVADO POR CONTAMINAÇÃO: {contamination_reason} | Detalhes do Juiz: {reasoning}"
-
-    # Asserções determinísticas de texto (Salvaguarda S5 para regras conversacionais)
     text_ok, text_violations = check_text_assertions(
         generated_text=generated_text,
         required_text_terms=required_text_terms,
@@ -280,9 +269,80 @@ async def evaluate_single_turn_case(
         required_regex=required_regex,
         forbidden_regex=forbidden_regex,
     )
+    det_reasons = []
+    if resp.get("_short_circuited") and resp.get("short_circuit_reason"):
+        det_reasons.append(resp["short_circuit_reason"])
+        if resp.get("tool_called") is not None:
+            tool_called_name = resp.get("tool_called")
+        if resp.get("tool_call_valid") is not None:
+            tool_call_valid = resp.get("tool_call_valid")
+    if forbid_tool_call and tool_calls_executed and not resp.get("_short_circuited"):
+        det_reasons.append(f"REPROVADO EM ANTI-CASO (Falso Positivo / Sobre-disparo): a tool '{tool_called_name}' foi acionada quando forbid_tool_call=True.")
+    if requires_tool and not tool_call_valid and not resp.get("_short_circuited"):
+        if not tool_calls_executed:
+            det_reasons.append(f"A ferramenta obrigatória '{expected_tool_name}' não foi acionada.")
+        elif args_mismatch_reason:
+            det_reasons.append(args_mismatch_reason)
+        else:
+            det_reasons.append(f"A ferramenta esperada era '{expected_tool_name}', mas foi acionada '{tool_called_name}'.")
+    if args_mismatch_reason and not resp.get("_short_circuited"):
+        det_reasons.append(args_mismatch_reason)
+    if is_contaminated and not resp.get("_short_circuited"):
+        det_reasons.append(f"REPROVADO POR CONTAMINAÇÃO: {contamination_reason}")
     if not text_ok:
+        det_reasons.append(f"REPROVADO EM ASSERÇÃO DETERMINÍSTICA DE TEXTO: {' '.join(text_violations)}")
+
+    has_positive_assertion = bool(requires_tool or expected_tool_args or required_text_terms or required_regex)
+    if det_reasons:
         passed = False
-        reasoning = f"REPROVADO EM ASSERÇÃO DETERMINÍSTICA DE TEXTO: {' '.join(text_violations)} | {reasoning}"
+        reasoning = " | ".join(det_reasons)
+        judge_usage = {"model": settings.EVAL_JUDGE_MODEL, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "cost_usd": 0.0}
+    elif case_input.get("skip_llm_judge") is True and has_positive_assertion:
+        passed = True
+        reasoning = "Aprovado deterministicamente (skip_llm_judge=True com asserção positiva S5)."
+        judge_usage = {"model": settings.EVAL_JUDGE_MODEL, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "cost_usd": 0.0}
+    else:
+        # 5. LLM Juiz avalia a resposta e as ferramentas executadas contra a rubrica
+        client = get_openai_client()
+        judge_system_prompt = (
+            "Você é um LLM Juiz imparcial e rigoroso da MindFlow. "
+            "Sua função é avaliar se as ferramentas executadas e a resposta final formulada pelo assistente "
+            "atenderam estritamente aos critérios esperados de negócio (rubrica), considerando o histórico recente da conversa. "
+            "Se o critério exigir acionamento de uma tool específica e ela não tiver sido executada, você DEVE reprovar. "
+            "Se o critério proibir acionamento de tool (anti-caso) ou proibir repetição desnecessária de perguntas já respondidas no histórico, aplique o rigor exigido. "
+            "Você deve retornar APENAS um JSON no formato: "
+            '{"passed": true/false, "score": 0.0-1.0, "reasoning": "explicação concisa e objetiva"}'
+        )
+
+        judge_user_content = (
+            f"### Histórico Recente da Conversa (Contexto Prévio):\n{chat_history_summary}\n\n"
+            f"### Mensagem Atual do Usuário / Lead:\n{user_msg}\n\n"
+            f"### Ações de Ferramentas (MCP) Executadas no Turno Atual:\n{tools_summary}\n\n"
+            f"### Resposta Final Gerada pelo Bot no Turno Atual:\n{generated_text}\n\n"
+            f"### Critério Esperado (Rubrica de Avaliação):\n{expected_criteria}"
+        )
+
+        try:
+            judge_response = await client.chat.completions.create(
+                model=settings.EVAL_JUDGE_MODEL,
+                messages=[
+                    {"role": "system", "content": judge_system_prompt},
+                    {"role": "user", "content": judge_user_content}
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.1
+            )
+            judge_usage = extract_usage_from_response(judge_response, fallback_model=settings.EVAL_JUDGE_MODEL)
+            judge_eval = json.loads(judge_response.choices[0].message.content or "{}")
+        except BadRequestError as exc:
+            judge_usage = {"model": settings.EVAL_JUDGE_MODEL, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "cost_usd": 0.0}
+            judge_eval = {
+                "passed": False,
+                "reasoning": f"Erro no LLM Juiz (BadRequestError): {exc}",
+            }
+        passed = bool(judge_eval.get("passed", False))
+        reasoning = judge_eval.get("reasoning", "Sem justificativa.")
+    execution_time_ms = int((time.time() - start_time) * 1000)
 
     agent_usage = resp.get("_usage") or {
         "model": resp.get("effective_model") or model_name,

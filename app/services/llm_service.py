@@ -1,7 +1,7 @@
 import json
 import difflib
-from typing import Dict, Any, List, Optional
-from openai import AsyncOpenAI
+from typing import Dict, Any, List, Optional, Callable, Tuple
+from openai import AsyncOpenAI, BadRequestError, RateLimitError
 from app.config import settings
 from app.services.cost_service import extract_usage_from_response, merge_usage, record_ledger_usage_async
 
@@ -16,19 +16,20 @@ def get_openai_client() -> AsyncOpenAI:
         _openai_client = AsyncOpenAI(api_key=key)
     return _openai_client
 
-def get_default_datetime_variables() -> Dict[str, str]:
+def get_default_datetime_variables(reference_now: Optional[datetime] = None) -> Dict[str, str]:
     """Retorna variáveis canônicas de data e horário atual (horário de Brasília UTC-3)."""
-    now = None
-    try:
-        from zoneinfo import ZoneInfo
-        now = datetime.now(ZoneInfo("America/Sao_Paulo"))
-    except Exception:
+    now = reference_now
+    if now is None:
         try:
-            import pytz
-            now = datetime.now(pytz.timezone("America/Sao_Paulo"))
+            from zoneinfo import ZoneInfo
+            now = datetime.now(ZoneInfo("America/Sao_Paulo"))
         except Exception:
-            from datetime import timezone, timedelta
-            now = datetime.now(timezone(timedelta(hours=-3)))
+            try:
+                import pytz
+                now = datetime.now(pytz.timezone("America/Sao_Paulo"))
+            except Exception:
+                from datetime import timezone, timedelta
+                now = datetime.now(timezone(timedelta(hours=-3)))
 
     dias_semana = [
         "Segunda-feira",
@@ -76,13 +77,13 @@ def get_default_datetime_variables() -> Dict[str, str]:
         "current_datetime": f"{data_iso} {hora_br}",
     }
 
-def render_prompt_template(template: str, variables: Optional[Dict[str, Any]] = None) -> str:
+def render_prompt_template(template: str, variables: Optional[Dict[str, Any]] = None, reference_now: Optional[datetime] = None) -> str:
     """
     Substitui variáveis de template {{ variavel }} ou { variavel } com segurança,
     injetando automaticamente variáveis de data e horário atual em todas as execuções de todos os agentes.
     Preserva valores explícitos passados em `variables` (essencial para reprodutibilidade de evals).
     """
-    vars_merged = get_default_datetime_variables()
+    vars_merged = get_default_datetime_variables(reference_now=reference_now)
     if variables:
         for k, v in variables.items():
             if v is not None:
@@ -148,6 +149,24 @@ def _truncate_chat_history(
     return selected
 
 
+async def _create_completion_with_fallback(client: AsyncOpenAI, kwargs: Dict[str, Any]):
+    try:
+        return await client.chat.completions.create(**kwargs)
+    except (BadRequestError, RateLimitError) as exc:
+        msg = str(exc).lower()
+        retry_kwargs = dict(kwargs)
+        changed = False
+        if "service_tier" in retry_kwargs and ("service_tier" in msg or "flex" in msg or isinstance(exc, RateLimitError)):
+            retry_kwargs.pop("service_tier", None)
+            changed = True
+        if "prompt_cache_key" in retry_kwargs and "prompt_cache_key" in msg:
+            retry_kwargs.pop("prompt_cache_key", None)
+            changed = True
+        if changed:
+            return await client.chat.completions.create(**retry_kwargs)
+        raise
+
+
 async def generate_chat_response(
     system_prompt: str,
     user_message: str,
@@ -156,7 +175,10 @@ async def generate_chat_response(
     temperature: float = 0.7,
     tools: Optional[List[Dict[str, Any]]] = None,
     mcp_tool_map: Optional[Dict[str, str]] = None,
-    version_id: Optional[Any] = None
+    version_id: Optional[Any] = None,
+    prompt_cache_key: Optional[str] = None,
+    service_tier: Optional[str] = None,
+    first_turn_validator: Optional[Callable[[List[Dict[str, Any]], str], Tuple[bool, Optional[str], Optional[str], Optional[bool]]]] = None,
 ) -> Dict[str, Any]:
     """Gera resposta via OpenAI com suporte a Function Calling real via servidores MCP."""
     client = get_openai_client()
@@ -188,10 +210,41 @@ async def generate_chat_response(
     }
     if tools:
         kwargs["tools"] = tools
+    if prompt_cache_key:
+        kwargs["prompt_cache_key"] = prompt_cache_key
+    if service_tier:
+        kwargs["service_tier"] = service_tier
 
-    response = await client.chat.completions.create(**kwargs)
+    response = await _create_completion_with_fallback(client, kwargs)
     choice = response.choices[0]
     tool_calls_executed = []
+
+    # Curto-circuito determinístico pós-Turno 1 (antes de executar MCP real e 2ª chamada)
+    if first_turn_validator is not None:
+        parsed_tcs = []
+        for tc in (choice.message.tool_calls or []):
+            try:
+                t_args = json.loads(tc.function.arguments or "{}")
+            except Exception:
+                t_args = {}
+            parsed_tcs.append({"tool_name": tc.function.name, "input": t_args})
+        ok_t1, sc_reason, sc_tool_called, sc_tool_valid = first_turn_validator(parsed_tcs, choice.message.content or "")
+        if not ok_t1:
+            u1 = extract_usage_from_response(response, fallback_model=model)
+            return {
+                "content": choice.message.content or "",
+                "tool_calls_executed": [{"tool_name": t["tool_name"], "input": t["input"], "output": "[SHORT_CIRCUIT_SKIPPED_MCP]", "latency_ms": 0, "status": "skipped"} for t in parsed_tcs],
+                "tokens_input": u1["prompt_tokens"],
+                "tokens_output": u1["completion_tokens"],
+                "cached_tokens": u1["cached_tokens"],
+                "effective_model": u1["model"],
+                "cost_usd": u1["cost_usd"],
+                "_usage": u1,
+                "_short_circuited": True,
+                "short_circuit_reason": sc_reason,
+                "tool_called": sc_tool_called,
+                "tool_call_valid": sc_tool_valid,
+            }
 
     # Se o modelo decidiu acionar ferramentas reais (Function Calling)
     if choice.message.tool_calls:
@@ -226,11 +279,18 @@ async def generate_chat_response(
             })
 
         # Segunda chamada ao modelo para formular a resposta final contextualizada com os dados da ferramenta
-        second_resp = await client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=temperature
-        )
+        second_kwargs: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if tools:
+            second_kwargs["tools"] = tools
+        if prompt_cache_key:
+            second_kwargs["prompt_cache_key"] = prompt_cache_key
+        if service_tier:
+            second_kwargs["service_tier"] = service_tier
+        second_resp = await _create_completion_with_fallback(client, second_kwargs)
         final_choice = second_resp.choices[0]
         u1 = extract_usage_from_response(response, fallback_model=model)
         u2 = extract_usage_from_response(second_resp, fallback_model=model)
@@ -680,13 +740,23 @@ async def generate_prompt_meta_suggestion(
                 b_case["output"] = eval_case_res.get("output")
                 tools_consulted.append(b_case)
 
-            # 2. Executa a suíte completa de evals contra o novo prompt em tempo real
+            # 2. Executa validação cirúrgica (targeted) no caso criado nesta rodada
+            target_ids = []
+            for tc_item in tools_consulted:
+                if tc_item.get("tool_name") == "manage_prompt_eval_case":
+                    c_out = tc_item.get("output") or {}
+                    c_id = (c_out.get("case") or {}).get("id") or c_out.get("case_id")
+                    if c_id:
+                        target_ids.append(str(c_id))
+            suite_args = {
+                "live_prompt_text": suggested,
+                "test_live_editor_prompt": True,
+            }
+            if target_ids:
+                suite_args["dataset_ids"] = target_ids
             eval_suite_res = await execute_generator_tool_call(
                 tool_name="run_prompt_eval_suite",
-                arguments={
-                    "live_prompt_text": suggested,
-                    "test_live_editor_prompt": True,
-                },
+                arguments=suite_args,
                 context=tool_context,
             )
             b_suite = dict(eval_suite_res["badge"])

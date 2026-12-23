@@ -445,11 +445,18 @@ async def execute_paired_experiment(
     session.add(run_row)
     await session.commit()
 
+    from app.services.mcp_service import get_client_mcp_urls, get_client_tools_and_map
+    from app.routers.evals import _get_batch_reference_now
+    sci_ref_now = _get_batch_reference_now()
+    sci_mcp_urls = await get_client_mcp_urls(prompt_id=treat.prompt_id, client_id=treat.client_id)
+    sci_preloaded_mcp = await get_client_tools_and_map(sci_mcp_urls)
+    eff_sci_temp = payload.eval_temperature if payload.eval_temperature is not None else None
+
     async def _run(version, c):
         return await evaluate_single_turn_case(
             prompt_text=version.prompt_text,
             model_name=version.model_name,
-            temperature=version.temperature,
+            temperature=eff_sci_temp if eff_sci_temp is not None else version.temperature,
             case_input=c.input_data,
             expected_criteria=c.expected_criteria,
             prompt_id=version.prompt_id,
@@ -465,6 +472,9 @@ async def execute_paired_experiment(
             forbidden_text_terms=c.forbidden_text_terms or [],
             required_regex=c.required_regex or [],
             forbidden_regex=c.forbidden_regex or [],
+            reference_now=sci_ref_now,
+            preloaded_mcp=sci_preloaded_mcp,
+            prompt_cache_key=f"promptops:v:{version.id}",
         )
 
     outcomes, raw_cases = [], []

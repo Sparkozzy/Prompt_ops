@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     ANTHROPIC_API_KEY: Optional[str] = None
 
     # Evaluations
-    EVAL_JUDGE_MODEL: str = "gpt-4o"
+    EVAL_JUDGE_MODEL: str = "gpt-4o-mini"
     EVAL_APPROVAL_THRESHOLD: float = 0.90
 
     def get_effective_supabase_url(self) -> str:

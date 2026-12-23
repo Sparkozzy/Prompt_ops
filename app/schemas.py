@@ -170,6 +170,10 @@ class EvalRunTrigger(BaseModel):
     version_id: UUID
     triggered_by: str = "manual"  # manual, pre_publish ou targeted
     dataset_ids: Optional[List[UUID]] = None
+    stop_on_gate_failure: bool = True
+    eval_temperature: Optional[float] = None
+    service_tier: Optional[str] = None
+    concurrency: int = Field(default=4, ge=1, le=8)
 
 
 class EvalCaseResultRead(BaseModel):
@@ -384,6 +388,8 @@ class ExecutePairedExperimentRequest(BaseModel):
     author_email: str = "antigravity@mindflow-ia.com"
     is_new_prompt_creation: bool = False
     lower_tier_run_id: Optional[str] = None
+    reuse_control_baseline: bool = False
+    eval_temperature: Optional[float] = None
 
 
 class GlobalEvalCaseCreate(BaseModel):

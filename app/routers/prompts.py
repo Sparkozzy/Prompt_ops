@@ -317,12 +317,16 @@ async def publish_version_to_production(
         run = (await session.execute(
             select(EvalRun).where(
                 EvalRun.version_id == version.id,
-                EvalRun.run_scope == "full_suite",
+                EvalRun.run_scope.in_(["full_suite", "full_suite_early_stopped"]),
                 EvalRun.status == "completed",
             ).order_by(EvalRun.completed_at.desc()).limit(1)
         )).scalar_one_or_none()
         if not run:
             reasons.append("full_suite_required: nenhuma suíte completa concluída para esta versão.")
+        elif run.run_scope == "full_suite_early_stopped":
+            reasons.append("full_suite_early_stopped: a última suíte completa foi interrompida por falha em Hard-Gate ou >10% de falhas.")
+        elif getattr(run, "eval_temperature", None) is not None and run.eval_temperature != version.temperature:
+            reasons.append(f"temperature_mismatch_gate: suíte avaliada em T={run.eval_temperature} != T_prod={version.temperature} (S1/S2).")
         else:
             if version.eval_score is None or version.eval_score < 0.90:
                 reasons.append(f"overall_score_gate: score {((version.eval_score or 0) * 100):.1f}% < 90%.")

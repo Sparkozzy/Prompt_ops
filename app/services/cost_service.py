@@ -25,7 +25,7 @@ _SNAPSHOT_RE = re.compile(r"-\d{4}-\d{2}-\d{2}$")
 
 
 def resolve_model_pricing(model_name: str) -> Tuple[Decimal, Decimal, Decimal]:
-    if not model_name:
+    if not model_name or not isinstance(model_name, str):
         return (Decimal("0"), Decimal("0"), Decimal("0"))
     key = model_name.strip()
     if key in MODEL_PRICING_PER_1M:
@@ -41,6 +41,7 @@ def calculate_openai_cost_usd(
     prompt_tokens: int,
     completion_tokens: int,
     cached_tokens: int = 0,
+    service_tier: Optional[str] = None,
 ) -> float:
     p_in, p_cached, p_out = resolve_model_pricing(model_name)
     uncached_in = max(0, int(prompt_tokens or 0) - int(cached_tokens or 0))
@@ -51,18 +52,28 @@ def calculate_openai_cost_usd(
         + Decimal(cached_in) * p_cached
         + Decimal(out_tok) * p_out
     ) / _ONE_MILLION
+    if service_tier == "flex":
+        cost = cost * Decimal("0.5")
     return float(cost.quantize(_QUANT, rounding=ROUND_HALF_UP))
 
 
 def extract_usage_from_response(response: Any, fallback_model: str = "") -> Dict[str, Any]:
     usage = getattr(response, "usage", None)
-    effective_model = getattr(response, "model", None) or fallback_model or "unknown"
-    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
-    completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0
+    raw_model = getattr(response, "model", None)
+    effective_model = raw_model if isinstance(raw_model, str) and raw_model else (fallback_model or "unknown")
+    def _safe_int(val):
+        try:
+            return int(val or 0)
+        except (TypeError, ValueError):
+            return 0
+    prompt_tokens = _safe_int(getattr(usage, "prompt_tokens", 0)) if usage else 0
+    completion_tokens = _safe_int(getattr(usage, "completion_tokens", 0)) if usage else 0
     details = getattr(usage, "prompt_tokens_details", None) if usage else None
-    cached_tokens = int(getattr(details, "cached_tokens", 0) or 0) if details else 0
+    cached_tokens = _safe_int(getattr(details, "cached_tokens", 0)) if details else 0
+    raw_tier = getattr(response, "service_tier", None)
+    effective_tier = raw_tier if isinstance(raw_tier, str) else None
     cost_usd = calculate_openai_cost_usd(
-        effective_model, prompt_tokens, completion_tokens, cached_tokens
+        effective_model, prompt_tokens, completion_tokens, cached_tokens, service_tier=effective_tier
     )
     return {
         "model": effective_model,

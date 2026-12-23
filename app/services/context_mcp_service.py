@@ -1493,6 +1493,7 @@ async def execute_generator_tool_call(
             channel=arguments.get("channel") or channel or "whatsapp",
             live_prompt_text=arguments.get("live_prompt_text") or current_prompt,
             test_live_editor_prompt=bool(arguments.get("test_live_editor_prompt", True)),
+            dataset_ids=arguments.get("dataset_ids"),
             _session_factory=session_factory,
         )
         pct = res.get("approval_pct", 0)

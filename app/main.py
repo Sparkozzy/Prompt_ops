@@ -77,6 +77,7 @@ async def on_startup():
         await conn.execute(text("ALTER TABLE prompt_eval_runs ADD COLUMN IF NOT EXISTS service_name VARCHAR(50) NOT NULL DEFAULT 'prompt_ops';"))
         await conn.execute(text("ALTER TABLE prompt_eval_runs ADD COLUMN IF NOT EXISTS model VARCHAR(100);"))
         await conn.execute(text("ALTER TABLE prompt_eval_runs ADD COLUMN IF NOT EXISTS judge_model VARCHAR(100);"))
+        await conn.execute(text("ALTER TABLE prompt_eval_runs ADD COLUMN IF NOT EXISTS eval_temperature DOUBLE PRECISION;"))
         await conn.execute(text("ALTER TABLE prompt_eval_runs ADD COLUMN IF NOT EXISTS prompt_tokens INTEGER NOT NULL DEFAULT 0;"))
         await conn.execute(text("ALTER TABLE prompt_eval_runs ADD COLUMN IF NOT EXISTS completion_tokens INTEGER NOT NULL DEFAULT 0;"))
         await conn.execute(text("ALTER TABLE prompt_eval_runs ADD COLUMN IF NOT EXISTS cached_tokens INTEGER NOT NULL DEFAULT 0;"))

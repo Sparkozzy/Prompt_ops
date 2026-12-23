@@ -103,6 +103,7 @@ class EvalRun(Base):
     service_name = Column(String(50), default="prompt_ops", nullable=False)
     model = Column(String(100), nullable=True)
     judge_model = Column(String(100), nullable=True)
+    eval_temperature = Column(Float, nullable=True)
     prompt_tokens = Column(Integer, default=0, nullable=False)
     completion_tokens = Column(Integer, default=0, nullable=False)
     cached_tokens = Column(Integer, default=0, nullable=False)
